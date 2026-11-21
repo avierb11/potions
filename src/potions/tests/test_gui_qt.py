@@ -3756,6 +3756,177 @@ class TestParamPanel:
             panel.deleteLater()
             pump()
 
+    # ---- The Simulation period group ---- #
+
+    def test_simulation_group_default(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+    ) -> None:
+        """A panel built without a period holds the default simulation."""
+        panel = self._make_panel(input_data)
+        try:
+            group: gui_param_panel.ThemedGroup = panel._sim_group
+            assert group._title == "Simulation period"
+            assert group.theme is None
+            # The group leads the container, before every parameter group.
+            assert panel._container_layout.indexOf(group) == 0
+            assert (
+                panel._sim_from_edit.date().toString(Qt.DateFormat.ISODate)
+                == input_data.window[0].strftime("%Y-%m-%d")
+            )
+            assert (
+                panel._sim_to_edit.date().toString(Qt.DateFormat.ISODate)
+                == input_data.window[1].strftime("%Y-%m-%d")
+            )
+            assert panel._sim_spinup_spin.maximum() == len(input_data.record) // 2
+            assert panel._sim_spinup_spin.value() == gui_data.NUM_SPINUP_DAYS
+            assert panel.simulation() == gui_data.default_simulation(
+                input_data.window
+            )
+            # The pickers cannot leave the loaded record's span.
+            assert panel._sim_from_edit.minimumDate().toPython() == (
+                input_data.window[0].date()
+            )
+            assert panel._sim_to_edit.maximumDate().toPython() == (
+                input_data.window[1].date()
+            )
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_set_simulation(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+    ) -> None:
+        """`set_simulation` sets the controls silently and round-trips."""
+        panel = self._make_panel(input_data)
+        try:
+            emitted: list[gui_data.SimulationPeriod] = []
+            panel.simulation_changed.connect(emitted.append)
+            period: gui_data.SimulationPeriod = gui_data.SimulationPeriod(
+                pd.Timestamp("2019-01-01"), pd.Timestamp("2019-06-30"), 100
+            )
+            panel.set_simulation(period)
+            assert emitted == []
+            assert panel.simulation() == period
+            assert panel._sim_from_edit.date() == QDate(2019, 1, 1)
+            assert panel._sim_to_edit.date() == QDate(2019, 6, 30)
+            assert panel._sim_spinup_spin.value() == 100
+            summary: str = panel._sim_summary.text()
+            assert "2019-01-01" in summary
+            assert "2019-06-30" in summary
+            assert "100 d warm-up" in summary
+            assert "181 scored days" in summary
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_simulation_from_clamped_to_to(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+    ) -> None:
+        """Moving *From* past *To* lifts *To* and emits once, clamped."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.set_simulation(
+                gui_data.SimulationPeriod(
+                    pd.Timestamp("2019-01-01"), pd.Timestamp("2019-06-30"), 100
+                )
+            )
+            emitted: list[gui_data.SimulationPeriod] = []
+            panel.simulation_changed.connect(emitted.append)
+            panel._sim_from_edit.setDate(QDate(2020, 1, 1))
+            assert len(emitted) == 1
+            assert emitted[0] == gui_data.SimulationPeriod(
+                pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-01"), 100
+            )
+            assert panel._sim_to_edit.date() == QDate(2020, 1, 1)
+            assert panel.simulation() == emitted[0]
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_simulation_to_clamped_to_from(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+    ) -> None:
+        """Moving *To* before *From* lowers *From* and emits once, clamped."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.set_simulation(
+                gui_data.SimulationPeriod(
+                    pd.Timestamp("2019-01-01"), pd.Timestamp("2019-06-30"), 100
+                )
+            )
+            emitted: list[gui_data.SimulationPeriod] = []
+            panel.simulation_changed.connect(emitted.append)
+            panel._sim_to_edit.setDate(QDate(2018, 1, 1))
+            assert len(emitted) == 1
+            assert emitted[0] == gui_data.SimulationPeriod(
+                pd.Timestamp("2018-01-01"), pd.Timestamp("2018-01-01"), 100
+            )
+            assert panel._sim_from_edit.date() == QDate(2018, 1, 1)
+            assert panel.simulation() == emitted[0]
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_simulation_spinup_change_emits(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+    ) -> None:
+        """Editing the spin-up box emits once with the panel's period."""
+        panel = self._make_panel(input_data)
+        try:
+            emitted: list[gui_data.SimulationPeriod] = []
+            panel.simulation_changed.connect(emitted.append)
+            panel._sim_spinup_spin.setValue(365)
+            assert len(emitted) == 1
+            assert emitted[0] == panel.simulation()
+            assert emitted[0].spinup_days == 365
+            assert "365 d warm-up" in panel._sim_summary.text()
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_simulation_group_survives_rebuilds(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+    ) -> None:
+        """`reload` rebuilds the group in place; `reset_bounds` leaves it."""
+        panel = self._make_panel(input_data)
+        try:
+            period: gui_data.SimulationPeriod = gui_data.SimulationPeriod(
+                pd.Timestamp("2017-03-01"), pd.Timestamp("2020-02-29"), 45
+            )
+            panel.set_simulation(period)
+            emitted: list[gui_data.SimulationPeriod] = []
+            panel.simulation_changed.connect(emitted.append)
+
+            panel.reload(input_data, panel.selection())
+            assert emitted == []
+            assert panel.simulation() == period
+            assert panel._sim_group._title == "Simulation period"
+            assert panel._container_layout.indexOf(panel._sim_group) == 0
+
+            panel.reset_bounds()
+            assert panel.simulation() == period
+            assert panel._container_layout.indexOf(panel._sim_group) == 0
+            assert panel._container_layout.indexOf(panel._groups["hydrology"]) == 1
+            # The group carries no parameter cells, like *Plots* and *History*.
+            assert all(
+                panel._sim_group is not group for group in panel._groups.values()
+            )
+        finally:
+            panel.deleteLater()
+            pump()
+
     def test_reset_bounds(
         self,
         qapp: QApplication,

@@ -23,6 +23,11 @@ and is drawn with a thin border and an alternating row shading, so
 the grid reads as a table of cells.  Every group's title is
 left-aligned, so the titles line up at the panel's left edge.
 
+The "Simulation period" group at the head of the panel selects the
+scored span: the two date pickers of the simulation, the spin-up spin
+box warm up before it, and a caption summarizing the run; it emits
+`simulation_changed` whenever one of them changes.
+
 The "Plots" group carries the controls that select what the figures
 draw: the river-concentration figure's streamflow toggle and river
 species (shared with the zone-concentration figure), the zone
@@ -41,7 +46,8 @@ parameters to the panel without a re-run.
 
 from typing import Final
 
-from PySide6.QtCore import QDate, QEvent, QObject, Qt, Signal
+import pandas as pd
+from PySide6.QtCore import QDate, QDateTime, QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -57,6 +63,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -79,6 +86,8 @@ from potions.gui.data import (
     DEFAULT_WINDOW_START,
     GuiInputData,
     PlotSelection,
+    SimulationPeriod,
+    default_simulation,
 )
 
 # ==== Constants ==== #
@@ -964,7 +973,10 @@ class ParamPanel(QScrollArea):
     parameter, grouped by zone below the figure, plus the
     figure-selection controls.
 
-    The groups, in order, are: *Hydrology* (blue-themed; one cell
+    The groups, in order, are: *Simulation period* (the neutral group
+    of the scored span's date pickers, the spin-up length, and a
+    summary of the run they describe; it applies to the whole run and
+    stays visible in both modes), *Hydrology* (blue-themed; one cell
     per zone parameter, in the spec's zone order), *Catchment
     proportion* (the single area-fraction parameter, only when the
     model has one), *Reactive transport* (red-themed; per-zone
@@ -977,9 +989,10 @@ class ParamPanel(QScrollArea):
     reaction-rate figure, and the two date pickers of the
     plotting window), and *History* (the previous-runs dropdown, the
     *Overlay previous results* checkbox, and the *Use these
-    parameters* button).  The history group keeps no parameter
-    cells, so a bounds reset leaves it in place, and the window
-    fills its dropdown and answers its two controls.
+    parameters* button).  The simulation-period and history groups
+    keep no parameter cells, so a bounds reset leaves them in place,
+    and the window fills the history dropdown and answers its two
+    controls.
 
     In hydrology-only mode (the main window's *Hydrology only*
     checkbox), the *Reactive transport* and *Initial state* groups
@@ -1019,12 +1032,17 @@ class ParamPanel(QScrollArea):
         history_restore_requested: Emitted when the *Use these
             parameters* button is clicked; the window restores the
             selected run's parameters without a re-run.
+        simulation_changed: Emitted with the current
+            `SimulationPeriod` whenever a simulation-period control
+            changes; the window reassembles the run inputs from it.
 
     Args:
         input_data: The loaded calibration inputs (parameter bounds
             and the reaction network).
         selection: The plot selection to start from.
         parent: The parent widget; defaults to None.
+        simulation: The simulation period to start from; defaults to
+            `default_simulation(input_data.window)`.
     """
 
     value_changed = Signal(str)
@@ -1032,16 +1050,23 @@ class ParamPanel(QScrollArea):
     selection_changed = Signal(PlotSelection)
     history_changed = Signal()
     history_restore_requested = Signal()
+    simulation_changed = Signal(object)
 
     def __init__(
         self,
         input_data: GuiInputData,
         selection: PlotSelection,
         parent: QWidget | None = None,
+        simulation: SimulationPeriod | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWidgetResizable(True)
         self._input_data: GuiInputData = input_data
+        self._simulation: SimulationPeriod = (
+            simulation
+            if simulation is not None
+            else default_simulation(input_data.window)
+        )
         self._bounds: dict[str, tuple[float, float]] = dict(input_data.bounds)
         # The default of a free parameter is the midpoint of its
         # bounds; a degenerate parameter is pinned to its bound.
@@ -1061,6 +1086,10 @@ class ParamPanel(QScrollArea):
         self._container_layout.setSpacing(0)
         self.setWidget(container)
 
+        self._sim_group: ThemedGroup = self._build_simulation_group(
+            self._simulation
+        )
+        self._container_layout.addWidget(self._sim_group)
         self._build_param_groups(first_build=True)
         self._plots_group: ThemedGroup = self._build_plots_group(selection)
         self._container_layout.addWidget(self._plots_group)
@@ -1168,6 +1197,50 @@ class ParamPanel(QScrollArea):
                 edit.blockSignals(False)
         self._clamp_window()
 
+    def simulation(self) -> SimulationPeriod:
+        """
+        The current simulation period, as held by the controls' state.
+
+        Returns:
+            The `SimulationPeriod` of the two date pickers and the
+            spin-up spin box.
+        """
+        return SimulationPeriod(
+            pd.Timestamp(self._sim_from_edit.date().toPython()),
+            pd.Timestamp(self._sim_to_edit.date().toPython()),
+            self._sim_spinup_spin.value(),
+        )
+
+    def set_simulation(self, period: SimulationPeriod) -> None:
+        """
+        Set the simulation-period controls to `period`.
+
+        The controls' signals are blocked while this runs, so the
+        panel does not re-emit `simulation_changed`.  Dates outside
+        the loaded record's span are clamped by the pickers, a *from*
+        date standing past the *to* date lifts the *to* date, and a
+        spin-up longer than the spin box's maximum is clamped to it.
+
+        Args:
+            period: The simulation period to apply.
+        """
+        for edit in (self._sim_from_edit, self._sim_to_edit):
+            edit.blockSignals(True)
+        self._sim_from_edit.setDate(
+            QDate(period.start.year, period.start.month, period.start.day)
+        )
+        self._sim_to_edit.setDate(
+            QDate(period.end.year, period.end.month, period.end.day)
+        )
+        self._clamp_simulation()
+        for edit in (self._sim_from_edit, self._sim_to_edit):
+            edit.blockSignals(False)
+        self._sim_spinup_spin.blockSignals(True)
+        self._sim_spinup_spin.setValue(period.spinup_days)
+        self._sim_spinup_spin.blockSignals(False)
+        self._simulation = self.simulation()
+        self._sim_summary.setText(self._simulation_summary_text())
+
     def set_hydro_only(self, enabled: bool) -> None:
         """
         Hide (or show) the reactive-transport parts of the panel.
@@ -1235,9 +1308,10 @@ class ParamPanel(QScrollArea):
         the old ones, and every parameter starts at its new default
         (a pinned parameter at its bound, a free one at the midpoint
         of its range).  The plot-selection group is rebuilt from
-        ``selection`` and the history group is kept (the window
-        refills its dropdown).  The hydrology-only visibility is
-        re-applied.
+        ``selection``, the simulation-period group is rebuilt from the
+        panel's current period, and the history group is kept (the
+        window refills its dropdown).  The hydrology-only visibility
+        is re-applied.
 
         Args:
             input_data: The new model's assembled inputs.
@@ -1256,6 +1330,8 @@ class ParamPanel(QScrollArea):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        self._sim_group = self._build_simulation_group(self._simulation)
+        self._container_layout.addWidget(self._sim_group)
         self._build_param_groups(first_build=True)
         self._plots_group = self._build_plots_group(selection)
         self._container_layout.addWidget(self._plots_group)
@@ -1348,7 +1424,10 @@ class ParamPanel(QScrollArea):
                 before the plot-selection group).
         """
         if first_build:
-            insert_at: int = 0
+            # Index 0 is the simulation-period group, added before this
+            # call by `__init__` and `reload`; the parameter groups
+            # follow it.
+            insert_at: int = 1
         else:
             for group in self._groups.values():
                 self._container_layout.removeWidget(group)
@@ -1487,6 +1566,81 @@ class ParamPanel(QScrollArea):
             free_cell.edit_requested.connect(self._on_bounds_edit)
             self._rows[key] = free_cell
         group.add_widget(self._rows[key])
+
+    def _build_simulation_group(self, period: SimulationPeriod) -> ThemedGroup:
+        """
+        The neutral "Simulation period" group: the scored span's two
+        date pickers, the spin-up length, and a caption summarizing
+        the run they describe.
+
+        The pickers span the loaded record's forcing window, so a
+        scored date outside the record cannot be selected; the
+        spin-up box allows up to half the record's days (the cap
+        `load_input_data` applies).  The group applies to the whole
+        run in both modes and keeps no parameter cells, so it stays
+        out of `self._groups` and a bounds reset leaves it in place.
+
+        Args:
+            period: The simulation period to start from.
+        """
+        group: ThemedGroup = ThemedGroup(
+            "Simulation period", None, grid_columns=2
+        )
+        # The pickers span the loaded record's forcing window.
+        window_start: str = self._input_data.window[0].strftime("%Y-%m-%d")
+        window_end: str = self._input_data.window[1].strftime("%Y-%m-%d")
+        self._sim_from_row: QWidget
+        self._sim_from_edit: QDateEdit
+        self._sim_from_row, self._sim_from_edit = labeled_date_edit(
+            "From",
+            period.start.strftime("%Y-%m-%d"),
+            window_start,
+            window_end,
+        )
+        self._sim_from_edit.dateTimeChanged.connect(
+            self._on_simulation_from_changed
+        )
+        group.add_widget(self._sim_from_row)
+        self._sim_to_row: QWidget
+        self._sim_to_edit: QDateEdit
+        self._sim_to_row, self._sim_to_edit = labeled_date_edit(
+            "To",
+            period.end.strftime("%Y-%m-%d"),
+            window_start,
+            window_end,
+        )
+        self._sim_to_edit.dateTimeChanged.connect(
+            self._on_simulation_to_changed
+        )
+        group.add_widget(self._sim_to_row)
+
+        spin_row: QWidget = QWidget()
+        spin_layout: QHBoxLayout = QHBoxLayout(spin_row)
+        spin_layout.setContentsMargins(0, 0, 0, 0)
+        spin_layout.addWidget(QLabel("Spin-up (days)"))
+        self._sim_spinup_spin: QSpinBox = QSpinBox()
+        self._sim_spinup_spin.setToolTip(
+            "Days of warm-up integrated before the scored start; the "
+            "measured series are ignored over them."
+        )
+        self._sim_spinup_spin.setRange(0, len(self._input_data.record) // 2)
+        self._sim_spinup_spin.setSuffix(" d")
+        self._sim_spinup_spin.setValue(period.spinup_days)
+        self._sim_spinup_spin.valueChanged.connect(
+            self._on_simulation_spinup_changed
+        )
+        spin_layout.addWidget(self._sim_spinup_spin)
+        spin_layout.addStretch()
+        group.add_widget(spin_row)
+
+        self._sim_summary: QLabel = QLabel()
+        self._sim_summary.setWordWrap(True)
+        self._sim_summary.setStyleSheet("color: gray;")
+        group.add_header(self._sim_summary)
+
+        self._simulation = self.simulation()
+        self._sim_summary.setText(self._simulation_summary_text())
+        return group
 
     def _build_plots_group(self, selection: PlotSelection) -> ThemedGroup:
         """
@@ -1812,6 +1966,69 @@ class ParamPanel(QScrollArea):
             self._window_to_edit.blockSignals(True)
             self._window_to_edit.setDate(self._window_from_edit.date())
             self._window_to_edit.blockSignals(False)
+
+    def _on_simulation_from_changed(self, _moment: QDateTime) -> None:
+        """
+        The *from* date moved: lift the *to* date to at least the
+        *from* date, then re-emit the period.
+
+        Mirrors `_on_window_from_changed`: the fix is applied with the
+        other picker's signals blocked, so exactly one
+        `simulation_changed` follows.
+        """
+        if self._sim_to_edit.date() < self._sim_from_edit.date():
+            self._sim_to_edit.blockSignals(True)
+            self._sim_to_edit.setDate(self._sim_from_edit.date())
+            self._sim_to_edit.blockSignals(False)
+        self._update_simulation()
+
+    def _on_simulation_to_changed(self, _moment: QDateTime) -> None:
+        """
+        The *to* date moved: lower the *from* date to at most the *to*
+        date, then re-emit the period.
+
+        Mirrors `_on_window_to_changed`.
+        """
+        if self._sim_from_edit.date() > self._sim_to_edit.date():
+            self._sim_from_edit.blockSignals(True)
+            self._sim_from_edit.setDate(self._sim_to_edit.date())
+            self._sim_from_edit.blockSignals(False)
+        self._update_simulation()
+
+    def _on_simulation_spinup_changed(self, _days: int) -> None:
+        """The spin-up box moved: re-emit the period."""
+        self._update_simulation()
+
+    def _update_simulation(self) -> None:
+        """Refresh the stored period and summary, then emit once."""
+        self._simulation = self.simulation()
+        self._sim_summary.setText(self._simulation_summary_text())
+        self.simulation_changed.emit(self._simulation)
+
+    def _clamp_simulation(self) -> None:
+        """
+        Keep the scored span ordered without emitting: when the *from*
+        date stands past the *to* date, the *to* date is lifted to it.
+        Used by `set_simulation`, whose signal blocks make the emitted
+        change redundant.
+        """
+        if self._sim_to_edit.date() < self._sim_from_edit.date():
+            self._sim_to_edit.blockSignals(True)
+            self._sim_to_edit.setDate(self._sim_from_edit.date())
+            self._sim_to_edit.blockSignals(False)
+
+    def _simulation_summary_text(self) -> str:
+        """
+        The caption of the current period: its dates, warm-up length,
+        and scored-day count.
+        """
+        period: SimulationPeriod = self._simulation
+        scored_days: int = (period.end - period.start).days + 1
+        return (
+            f"{period.start.date()} → {period.end.date()}"
+            f"  ·  {period.spinup_days} d warm-up"
+            f"  ·  {scored_days} scored days"
+        )
 
     def _on_history_changed(self) -> None:
         """Re-emit a change of the history dropdown or the overlay checkbox."""
