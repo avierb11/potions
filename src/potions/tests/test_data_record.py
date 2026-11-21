@@ -612,6 +612,280 @@ class TestReadRecord:
 
 
 # ------------------------------------------------------------------ #
+# Simulation periods
+# ------------------------------------------------------------------ #
+
+
+def ramped_frame(index: pd.DatetimeIndex) -> pd.DataFrame:
+    """A daily record frame whose precip and streamflow ramp with the
+    day number, so copied forcing rows can be told from recorded ones."""
+    n: int = len(index)
+    return pd.DataFrame(
+        {
+            "date": index.strftime("%Y-%m-%d"),
+            "precip": np.arange(n, dtype=float),
+            "temp": np.full(n, 5.0),
+            "pet": np.full(n, 2.0),
+            "q_meas": np.arange(n, dtype=float),
+        }
+    )
+
+
+class TestSimulationPeriod:
+    """`SimulationPeriod` selects the scored span of the record and the
+    warm-up forcing that precedes it: real record forcing inside the
+    record, the record's leading days copied backward before its first
+    day, measured values NaN over the whole warm-up and on every copied
+    row, and the run sliced to end at the period's end date."""
+
+    def test_defaults_repr_and_dict(self) -> None:
+        """A period defaults to zero spin-up and serializes its dates
+        as ISO strings; `default_simulation` is the full record with
+        the standing two-year spin-up."""
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2019-01-01"), pd.Timestamp("2019-12-31")
+        )
+        assert period.spinup_days == 0
+        assert repr(period) == (
+            "SimulationPeriod(start=2019-01-01, end=2019-12-31, "
+            "spinup_days=0)"
+        )
+        assert period.to_dict() == {
+            "start": "2019-01-01",
+            "end": "2019-12-31",
+            "spinup_days": 0,
+        }
+        window: tuple[pd.Timestamp, pd.Timestamp] = (
+            pd.Timestamp("2014-10-01"),
+            pd.Timestamp("2021-09-30"),
+        )
+        assert gui_data.default_simulation(window) == gui_data.SimulationPeriod(
+            window[0], window[1], gui_data.NUM_SPINUP_DAYS
+        )
+
+    def test_default_load_records_period_and_record(self) -> None:
+        """The default load applies the default period and keeps the
+        pre-spin-up record frame."""
+        data: gui_data.GuiInputData = gui_data.load_input_data()
+        assert data.simulation == gui_data.default_simulation(data.window)
+        assert data.simulation.spinup_days == gui_data.NUM_SPINUP_DAYS
+        assert len(data.record) == 2557
+        assert data.record.index[0] == pd.Timestamp("2014-10-01")
+        assert data.record.index[-1] == pd.Timestamp("2021-09-30")
+
+    def test_default_slice_equals_with_spinup(self) -> None:
+        """Slicing the full record with the default spin-up is frame-
+        identical to `with_spinup` (the byte-identity invariant)."""
+        df: pd.DataFrame = gui_data.read_record(
+            gui_data.DEFAULT_CSV_PATH, gui_data.default_network()
+        )
+        measured: list[str] = [
+            column
+            for column in df.columns
+            if column not in ("precip", "temp", "pet", "q_meas")
+        ]
+        old: pd.DataFrame = gui_data.with_spinup(
+            df, measured, gui_data.NUM_SPINUP_DAYS
+        )
+        new: pd.DataFrame = gui_data.slice_simulation(
+            df,
+            measured,
+            gui_data.SimulationPeriod(
+                df.index[0], df.index[-1], gui_data.NUM_SPINUP_DAYS
+            ),
+        )
+        pd.testing.assert_frame_equal(old, new)
+
+    def test_mid_record_period_uses_real_warmup(self, tmp_path: Path) -> None:
+        """A period whose warm-up falls inside the record uses the
+        record's real forcing there (no copied rows) and NaN
+        measurements over the warm-up only."""
+        path: Path = tmp_path / "long.csv"
+        index: pd.DatetimeIndex = pd.date_range(
+            "2019-01-01", periods=1000, freq="D"
+        )
+        forcing_frame(index).to_csv(path, index=False)
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2019-06-01"), pd.Timestamp("2019-12-31"), 100
+        )
+        data: gui_data.GuiInputData = gui_data.load_input_data(
+            path, simulation=period
+        )
+        precip: pd.Series = data.forc.precip
+        assert len(precip) == 314
+        assert precip.index[0] == pd.Timestamp("2019-02-21")
+        assert precip.index[-1] == pd.Timestamp("2019-12-31")
+        assert not precip.isna().any()
+        q: pd.Series | None = data.q_meas
+        assert q is not None
+        assert q.iloc[:100].isna().all()
+        assert q.iloc[100:].notna().all()
+        assert list(q.iloc[100:]) == list(range(151, 365))
+        assert data.simulation == period
+
+    def test_spinup_spilling_before_the_record_copies(self, tmp_path: Path) -> None:
+        """A scored span at the record's start whose spin-up reaches
+        before the record copies the record's leading days backward:
+        the copied block is the record's first n_pre days shifted by
+        exactly n_pre days, its measured columns NaN throughout."""
+        path: Path = tmp_path / "pre.csv"
+        index: pd.DatetimeIndex = pd.date_range(
+            "2019-01-01", periods=300, freq="D"
+        )
+        ramped_frame(index).to_csv(path, index=False)
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2019-01-01"), pd.Timestamp("2019-03-31"), 61
+        )
+        data: gui_data.GuiInputData = gui_data.load_input_data(
+            path, simulation=period
+        )
+        precip: pd.Series = data.forc.precip
+        assert len(precip) == 151
+        assert precip.index[0] == pd.Timestamp("2018-11-01")
+        assert precip.index[-1] == pd.Timestamp("2019-03-31")
+        # 61 copied rows (the record's first 61 precip values, shifted
+        # 61 days back), then the real 90 rows.
+        assert list(precip.iloc[:61]) == list(range(61))
+        assert list(precip.iloc[61:]) == list(range(90))
+        q: pd.Series | None = data.q_meas
+        assert q is not None
+        assert q.iloc[:61].isna().all()
+        assert q.iloc[61:].notna().all()
+        assert list(q.iloc[61:]) == list(range(90))
+        assert data.simulation == period
+
+    def test_warmup_mixes_copied_and_record_rows(
+        self, tmp_path: Path
+    ) -> None:
+        """A warm-up that spans both sides of the record's start keeps
+        real forcing on both sides and NaN measurements across the
+        whole warm-up."""
+        path: Path = tmp_path / "mix.csv"
+        index: pd.DatetimeIndex = pd.date_range(
+            "2019-01-01", periods=400, freq="D"
+        )
+        ramped_frame(index).to_csv(path, index=False)
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2019-01-15"), pd.Timestamp("2019-02-15"), 30
+        )
+        data: gui_data.GuiInputData = gui_data.load_input_data(
+            path, simulation=period
+        )
+        precip: pd.Series = data.forc.precip
+        assert len(precip) == 62
+        assert precip.index[0] == pd.Timestamp("2018-12-16")
+        assert list(precip.iloc[:16]) == list(range(16))
+        assert list(precip.iloc[16:]) == list(range(46))
+        q: pd.Series | None = data.q_meas
+        assert q is not None
+        assert q.iloc[:30].isna().all()
+        assert q.iloc[30:].notna().all()
+        assert list(q.iloc[30:]) == list(range(14, 46))
+
+    def test_period_validation_errors(self, tmp_path: Path) -> None:
+        """Inconsistent periods raise with messages naming the
+        offending value."""
+        path: Path = tmp_path / "short.csv"
+        index: pd.DatetimeIndex = pd.date_range(
+            "2019-01-01", periods=30, freq="D"
+        )
+        forcing_frame(index).to_csv(path, index=False)
+        with pytest.raises(ValueError, match="before its start"):
+            gui_data.load_input_data(
+                path,
+                simulation=gui_data.SimulationPeriod(
+                    pd.Timestamp("2019-01-10"), pd.Timestamp("2019-01-05")
+                ),
+            )
+        with pytest.raises(ValueError, match="outside the record's span"):
+            gui_data.load_input_data(
+                path,
+                simulation=gui_data.SimulationPeriod(
+                    pd.Timestamp("2018-12-25"), pd.Timestamp("2019-01-10")
+                ),
+            )
+        with pytest.raises(ValueError, match="outside the record's span"):
+            gui_data.load_input_data(
+                path,
+                simulation=gui_data.SimulationPeriod(
+                    pd.Timestamp("2019-01-05"), pd.Timestamp("2019-02-10")
+                ),
+            )
+        with pytest.raises(ValueError, match="negative"):
+            gui_data.load_input_data(
+                path,
+                simulation=gui_data.SimulationPeriod(
+                    pd.Timestamp("2019-01-05"),
+                    pd.Timestamp("2019-01-10"),
+                    -5,
+                ),
+            )
+
+    def test_spinup_cap_applies_to_the_period(self, tmp_path: Path) -> None:
+        """The half-record cap applies to the period's spin-up: the
+        stored period carries the capped length and the run starts
+        that many days before the scored start."""
+        path: Path = tmp_path / "cap.csv"
+        index: pd.DatetimeIndex = pd.date_range(
+            "2019-01-01", periods=300, freq="D"
+        )
+        forcing_frame(index).to_csv(path, index=False)
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2019-03-01"), pd.Timestamp("2019-04-01"), 250
+        )
+        data: gui_data.GuiInputData = gui_data.load_input_data(
+            path, simulation=period
+        )
+        assert data.simulation.spinup_days == 150
+        assert data.forc.precip.index[0] == pd.Timestamp(
+            "2019-03-01"
+        ) - pd.Timedelta(days=150)
+
+    def test_rederive_preserves_metadata(self) -> None:
+        """Re-deriving against a new period reuses the loaded spec,
+        network, bounds, zone configurations, window, and record, and
+        rebuilds only the run forcing, measurements, and precip
+        concentrations."""
+        data: gui_data.GuiInputData = gui_data.load_input_data()
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2016-01-01"), pd.Timestamp("2019-12-31"), 365
+        )
+        derived: gui_data.GuiInputData = gui_data.rederive_input_data(
+            data, period
+        )
+        assert derived.spec is data.spec
+        assert derived.network is data.network
+        assert derived.zone_configs == data.zone_configs
+        assert derived.bounds == data.bounds
+        assert derived.window == data.window
+        assert derived.simulation == period
+        pd.testing.assert_frame_equal(derived.record, data.record)
+
+        precip: pd.Series = derived.forc.precip
+        assert len(precip) == 1826
+        assert precip.index[0] == pd.Timestamp("2015-01-01")
+        assert precip.index[-1] == pd.Timestamp("2019-12-31")
+        assert derived.precip_conc.shape == (2, 1826, 11)
+        q: pd.Series | None = derived.q_meas
+        assert q is not None
+        assert q.iloc[:365].isna().all()
+        assert q.iloc[365:].notna().all()
+        assert derived.conc_df.iloc[:365].isna().all().all()
+
+    def test_rederive_validates_the_period(self) -> None:
+        """Re-deriving validates the period against the stored record
+        span."""
+        data: gui_data.GuiInputData = gui_data.load_input_data()
+        with pytest.raises(ValueError, match="outside the record's span"):
+            gui_data.rederive_input_data(
+                data,
+                gui_data.SimulationPeriod(
+                    pd.Timestamp("2013-01-01"), pd.Timestamp("2013-12-31")
+                ),
+            )
+
+
+# ------------------------------------------------------------------ #
 # The None-safe run builders
 # ------------------------------------------------------------------ #
 

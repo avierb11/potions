@@ -177,6 +177,51 @@ class PlotSelection:
 
 
 @dataclass(frozen=True)
+class SimulationPeriod:
+    """
+    The simulation (scored) period and spin-up length of a GUI run.
+
+    The model integrates from ``start`` minus ``spinup_days`` and the
+    objectives score only the ``[start, end]`` span.  Warm-up days that
+    fall inside the record keep their real forcing; days before the
+    record's first day are covered by copying the record's leading days
+    backward (see `slice_simulation`).  The measured series are NaN
+    over the whole warm-up, so the scored span always rests on real
+    data.
+
+    Attributes:
+        start: The first scored day of the simulation.
+        end: The last scored day of the simulation.
+        spinup_days: The warm-up length in days preceding ``start``;
+            zero means the model starts at ``start``.
+    """
+
+    start: pd.Timestamp
+    end: pd.Timestamp
+    spinup_days: int = 0
+
+    def __repr__(self) -> str:
+        return (
+            f"SimulationPeriod(start={self.start.date()}, "
+            f"end={self.end.date()}, spinup_days={self.spinup_days})"
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        """
+        Serialize the period for the GUI state file.
+
+        Returns:
+            The period's dates as ISO date strings and its spin-up
+            length as an integer.
+        """
+        return {
+            "start": str(self.start.date()),
+            "end": str(self.end.date()),
+            "spinup_days": self.spinup_days,
+        }
+
+
+@dataclass(frozen=True)
 class GuiInputData:
     """
     All of the inputs a run of the East River GUI needs.
@@ -192,21 +237,26 @@ class GuiInputData:
             initial-state entries.
         zone_configs: The reactive-transport configuration of each
             model zone.
-        forc: The forcing data over the full (spin-up-inclusive)
-            record.
+        forc: The forcing data over the run: the spin-up followed by
+            the simulation period.
         precip_conc: The precipitation concentration array, one value
             per surface zone, day, and species.
-        q_meas: The measured streamflow over the full record, in
-            millimeters per day (catchment-mean depth); NaN during
-            the spin-up; None when the record carries no streamflow
-            column.
+        q_meas: The measured streamflow over the run, in millimeters
+            per day (catchment-mean depth); NaN over the spin-up;
+            None when the record carries no streamflow column.
         conc_df: The measured river concentrations — the network's
             measured columns, in species order with the derived DIC
-            last — over the full record, in moles per liter; NaN
-            during the spin-up and on days without a sample; zero
-            columns when the record carries no concentrations.
+            last — over the run, in moles per liter; NaN over the
+            spin-up and on days without a sample; zero columns when
+            the record carries no concentrations.
         window: The record's forcing span: the first and last date
             of the trimmed record (before the spin-up is prepended).
+        record: The trimmed record itself, before the spin-up and the
+            simulation-period slice are applied; re-deriving against
+            a new period re-slices it without re-reading the file.
+        simulation: The effective simulation period the run arrays
+            were built with: the scored span and the spin-up length
+            after the half-record cap.
     """
 
     spec: ModelSpec
@@ -218,6 +268,8 @@ class GuiInputData:
     q_meas: pd.Series | None
     conc_df: pd.DataFrame
     window: tuple[pd.Timestamp, pd.Timestamp]
+    record: pd.DataFrame
+    simulation: SimulationPeriod
 
 
 @dataclass(frozen=True)
@@ -932,20 +984,133 @@ def prefill_mapping(
     return columns, prefill
 
 
+def default_simulation(
+    window: tuple[pd.Timestamp, pd.Timestamp],
+) -> SimulationPeriod:
+    """
+    Build the default simulation period for a record's forcing span.
+
+    The default scores the entire record and integrates the standing
+    two-year spin-up before it — the arrangement every GUI run used
+    before the period became selectable.
+
+    Args:
+        window: The record's forcing span.
+
+    Returns:
+        The period spanning the record with `NUM_SPINUP_DAYS` days of
+        spin-up.
+    """
+    return SimulationPeriod(window[0], window[1], NUM_SPINUP_DAYS)
+
+
+def validate_simulation(
+    record_start: pd.Timestamp,
+    record_end: pd.Timestamp,
+    period: SimulationPeriod,
+) -> None:
+    """
+    Check a simulation period against the record it will be sliced from.
+
+    The scored span must lie inside the record's forcing span, so the
+    objectives always rest on real forcing and real measurements; a
+    spin-up that reaches before the record's first day is legal and is
+    covered by copied days.
+
+    Args:
+        record_start: The record's first date.
+        record_end: The record's last date.
+        period: The period to validate.
+
+    Raises:
+        ValueError: Raised when the spin-up length is negative, the
+            period ends before it starts, or either date falls outside
+            the record's span; the message names the offending value.
+    """
+    if period.spinup_days < 0:
+        raise ValueError(
+            f"Spin-up length must not be negative; got {period.spinup_days}."
+        )
+    if period.end < period.start:
+        raise ValueError(
+            f"Simulation end {period.end.date()} is before its start "
+            f"{period.start.date()}."
+        )
+    span: str = f"{record_start.date()} to {record_end.date()}"
+    if not record_start <= period.start <= record_end:
+        raise ValueError(
+            f"Simulation start {period.start.date()} is outside the "
+            f"record's span {span}."
+        )
+    if not record_start <= period.end <= record_end:
+        raise ValueError(
+            f"Simulation end {period.end.date()} is outside the "
+            f"record's span {span}."
+        )
+
+
+def slice_simulation(
+    df: pd.DataFrame,
+    measured_columns: list[str],
+    period: SimulationPeriod,
+) -> pd.DataFrame:
+    """
+    Slice the record to a simulation period and prepend its spin-up.
+
+    The run starts ``spinup_days`` days before the scored start and
+    ends at the scored end.  Warm-up days inside the record keep their
+    real forcing; days before the record's first day are covered by
+    copying the record's leading days backward — the first n days
+    shifted n days earlier, n being the distance from the run start to
+    the record's first day.  The measured columns (``q_meas`` and the
+    run's measured concentrations, whichever exist) are NaN over the
+    whole warm-up.  Slicing the full record with a spin-up is the same
+    record-plus-copy `with_spinup` always built.
+
+    Args:
+        df: The record indexed by daily dates, sorted ascending.
+        measured_columns: The run's measured concentration columns
+            (from `measured_columns` or the resolved species roles).
+        period: The simulation period to slice.
+
+    Returns:
+        The run frame: any copied leading days, then the record's days
+        from at most the record's first day through the scored end.
+    """
+    record_start: pd.Timestamp = df.index[0]
+    run_start: pd.Timestamp = period.start - pd.Timedelta(
+        days=period.spinup_days
+    )
+    run: pd.DataFrame = df.loc[max(run_start, record_start) : period.end]
+
+    if run_start < record_start:
+        n_pre: int = (record_start - run_start).days
+        copied: pd.DataFrame = df.iloc[:n_pre].copy()
+        copied.index = copied.index - pd.Timedelta(days=n_pre)
+        for column in ("q_meas", *measured_columns):
+            if column in copied.columns:
+                copied[column] = np.nan
+        run = pd.concat([copied, run])
+
+    warm: pd.Series = run.index.to_series() < period.start
+    for column in ("q_meas", *measured_columns):
+        if column in run.columns:
+            run[column] = run[column].mask(warm)
+    return run
+
+
 def with_spinup(
     df: pd.DataFrame,
     measured_columns: list[str],
     spinup_days: int = NUM_SPINUP_DAYS,
 ) -> pd.DataFrame:
     """
-    Prepend the spin-up to the record.
+    Prepend the spin-up to the full record.
 
-    The first ``spinup_days`` rows of the record are copied, their
-    index shifted back by the same number of days, and their measured
-    values (``q_meas`` and the run's measured concentration columns,
-    whichever exist) set to NaN, so the model integrates a spin-up
-    period before the first day of the record and the measured
-    series are sparse over it.
+    A convenience wrapper over `slice_simulation` for the full-record
+    default: the scored span is the record itself and the spin-up is
+    the classic block of copied leading days shifted back by the
+    spin-up length.
 
     Args:
         df: The record indexed by daily dates, sorted ascending.
@@ -962,92 +1127,91 @@ def with_spinup(
     """
     if spinup_days <= 0:
         return df.copy()
-    spinup: pd.DataFrame = df.iloc[:spinup_days].copy()
-    spinup.index = pd.DatetimeIndex(spinup.index) - pd.Timedelta(
-        days=spinup_days
+    return slice_simulation(
+        df,
+        measured_columns,
+        SimulationPeriod(df.index[0], df.index[-1], spinup_days),
     )
-    for column in ("q_meas",) + tuple(measured_columns):
-        if column in spinup.columns:
-            spinup[column] = np.nan
-    return pd.concat([spinup, df])
 
 
-def load_input_data(
-    path: Path = DEFAULT_CSV_PATH,
-    model_key: str = DEFAULT_MODEL_KEY,
-    network: pt.ReactionNetwork | None = None,
-    column_map: dict[str, str | None] | None = None,
-    spinup_days: int = NUM_SPINUP_DAYS,
-) -> GuiInputData:
+def _capped_period(
+    record: pd.DataFrame,
+    period: SimulationPeriod,
+) -> SimulationPeriod:
     """
-    Load and assemble the GUI inputs from a record spreadsheet.
-
-    Builds the selected model's bounds, loads the record through
-    `read_record` (CSV or XLSX; the roles auto-detected from the
-    column names or overridden by `column_map`; trimmed to the
-    forcing span), prepends the spin-up, and creates the forcing,
-    the precipitation concentrations, and the measured series.  The
-    measured series are the record's resolved species columns in
-    plot order (the default network's record yields "DOC", "Ca++",
-    "DIC" — species order, DIC last); a record without a streamflow
-    column loads with ``q_meas = None`` and one without
-    concentrations with an empty ``conc_df``.
+    Validate a simulation period against a record and cap its spin-up.
 
     Args:
-        path: The record file (a ``.csv`` or ``.xlsx`` spreadsheet);
-            defaults to the record shipped with the package.
-        model_key: The key of the selected model's spec; defaults to
-            the lateral three-layer model.
-        network: The run's reaction network; defaults to the SOC /
-            DOC / calcite network.
-        column_map: The explicit role → column override; None lets
-            the loader auto-detect the roles from the column names.
-        spinup_days: The spin-up length in days, capped at half the
-            record; defaults to `NUM_SPINUP_DAYS`.
+        record: The trimmed record the period will be sliced from.
+        period: The requested period.
 
     Returns:
-        The assembled `GuiInputData`; its ``window`` is the
-        record's forcing span.
+        The period with its spin-up length capped at half the record,
+        which keeps every scored day within the record even when the
+        spin-up reaches before the record's first day.
 
     Raises:
-        ValueError: Raised for an unknown model key or by the
-            record loader: an unsupported file extension, a missing
-            or duplicated date column, a non-numeric data column, an
-            unresolved required role, a role collision, a map value
-            pointing at a missing column, an interior forcing NaN,
-            a missing date, or a non-daily cadence.
+        ValueError: Raised by `validate_simulation`.
     """
-    spec: ModelSpec = get_model_spec(model_key)
-    network = network if network is not None else default_network()
-    bounds: dict[str, tuple[float, float]] = parameter_bounds(spec, network)
+    validate_simulation(record.index[0], record.index[-1], period)
+    return SimulationPeriod(
+        period.start,
+        period.end,
+        max(0, min(period.spinup_days, len(record) // 2)),
+    )
 
-    df: pd.DataFrame = read_record(path, network, column_map)
-    window: tuple[pd.Timestamp, pd.Timestamp] = (df.index[0], df.index[-1])
+
+def _assemble_run(
+    spec: ModelSpec,
+    network: pt.ReactionNetwork,
+    bounds: dict[str, tuple[float, float]],
+    zone_configs: dict[str, pt.RtZoneConfiguration],
+    window: tuple[pd.Timestamp, pd.Timestamp],
+    record: pd.DataFrame,
+    simulation: SimulationPeriod,
+) -> GuiInputData:
+    """
+    Slice a record against a validated period and assemble the inputs.
+
+    Args:
+        spec: The selected model's spec.
+        network: The run's reaction network.
+        bounds: The flat parameter bounds.
+        zone_configs: The reactive-transport configuration of each
+            model zone.
+        window: The record's forcing span.
+        record: The trimmed record.
+        simulation: The already-validated, already-capped simulation
+            period.
+
+    Returns:
+        The assembled `GuiInputData` for the period.
+    """
     measured: list[str] = [
         column
-        for column in df.columns
+        for column in record.columns
         if column not in ("precip", "temp", "pet", "q_meas")
     ]
-    df = with_spinup(df, measured, max(0, min(spinup_days, len(df) // 2)))
+    run: pd.DataFrame = slice_simulation(record, measured, simulation)
 
     precip_conc: np.ndarray = np.full(
         (
             len(spec.model_class.structure[0]),
-            len(df),
+            len(run),
             network.num_species,
         ),
         fill_value=1e-20,
         dtype=np.float64,
     )
     forc: pt.ForcingData = pt.ForcingData(
-        precip=df["precip"],
-        temp=df["temp"],
-        pet=df["pet"],
+        precip=run["precip"],
+        temp=run["temp"],
+        pet=run["pet"],
     )
     q_meas: pd.Series | None = (
-        df["q_meas"] if "q_meas" in df.columns else None
+        run["q_meas"] if "q_meas" in run.columns else None
     )
-    conc_df: pd.DataFrame = df[measured]
+    conc_df: pd.DataFrame = run[measured]
     # The palette is keyed by the species the figures plot — the
     # network's measured species, a superset of the record's columns —
     # so a record that measures fewer species (or none) still colors
@@ -1058,12 +1222,122 @@ def load_input_data(
         spec=spec,
         network=network,
         bounds=bounds,
-        zone_configs=spec.zone_configs,
+        zone_configs=zone_configs,
         forc=forc,
         precip_conc=precip_conc,
         q_meas=q_meas,
         conc_df=conc_df,
         window=window,
+        record=record,
+        simulation=simulation,
+    )
+
+
+def load_input_data(
+    path: Path = DEFAULT_CSV_PATH,
+    model_key: str = DEFAULT_MODEL_KEY,
+    network: pt.ReactionNetwork | None = None,
+    column_map: dict[str, str | None] | None = None,
+    spinup_days: int = NUM_SPINUP_DAYS,
+    simulation: SimulationPeriod | None = None,
+) -> GuiInputData:
+    """
+    Load and assemble the GUI inputs from a record spreadsheet.
+
+    Builds the selected model's bounds, loads the record through
+    `read_record` (CSV or XLSX; the roles auto-detected from the
+    column names or overridden by `column_map`; trimmed to the
+    forcing span), slices it to the simulation period with its
+    spin-up prepended, and creates the forcing, the precipitation
+    concentrations, and the measured series.  The measured series are
+    the record's resolved species columns in plot order (the default
+    network's record yields "DOC", "Ca++", "DIC" — species order, DIC
+    last); a record without a streamflow column loads with ``q_meas =
+    None`` and one without concentrations with an empty ``conc_df``.
+
+    Args:
+        path: The record file (a ``.csv`` or ``.xlsx`` spreadsheet);
+            defaults to the record shipped with the package.
+        model_key: The key of the selected model's spec; defaults to
+            the lateral three-layer model.
+        network: The run's reaction network; defaults to the SOC /
+            DOC / calcite network.
+        column_map: The explicit role → column override; None lets
+            the loader auto-detect the roles from the column names.
+        spinup_days: The spin-up length in days for the default
+            period, capped at half the record; defaults to
+            `NUM_SPINUP_DAYS`.  Ignored when ``simulation`` is given.
+        simulation: The simulation period to score; None scores the
+            full record with ``spinup_days`` spin-up.
+
+    Returns:
+        The assembled `GuiInputData`; its ``window`` is the record's
+        forcing span and its ``simulation`` the effective period.
+
+    Raises:
+        ValueError: Raised for an unknown model key or by the
+            record loader: an unsupported file extension, a missing
+            or duplicated date column, a non-numeric data column, an
+            unresolved required role, a role collision, a map value
+            pointing at a missing column, an interior forcing NaN,
+            a missing date, a non-daily cadence, or by
+            `validate_simulation`.
+    """
+    spec: ModelSpec = get_model_spec(model_key)
+    network = network if network is not None else default_network()
+    bounds: dict[str, tuple[float, float]] = parameter_bounds(spec, network)
+
+    record: pd.DataFrame = read_record(path, network, column_map)
+    window: tuple[pd.Timestamp, pd.Timestamp] = (record.index[0], record.index[-1])
+    period: SimulationPeriod = (
+        simulation
+        if simulation is not None
+        else SimulationPeriod(window[0], window[1], spinup_days)
+    )
+    return _assemble_run(
+        spec,
+        network,
+        bounds,
+        spec.zone_configs,
+        window,
+        record,
+        _capped_period(record, period),
+    )
+
+
+def rederive_input_data(
+    input_data: GuiInputData,
+    simulation: SimulationPeriod,
+) -> GuiInputData:
+    """
+    Rebuild the run arrays of loaded inputs for a new simulation period.
+
+    Changing the simulation period only changes the record slice and
+    the arrays cut from it; the loaded record, spec, network, bounds,
+    and zone configurations carry over untouched, so the GUI can move
+    the scored span without re-reading the record file or rebuilding
+    the model.
+
+    Args:
+        input_data: The loaded inputs whose record and metadata to
+            reuse.
+        simulation: The new simulation period to score.
+
+    Returns:
+        The re-assembled `GuiInputData` for the new period.
+
+    Raises:
+        ValueError: Raised by `validate_simulation` when the period
+            is inconsistent or falls outside the record's span.
+    """
+    return _assemble_run(
+        input_data.spec,
+        input_data.network,
+        input_data.bounds,
+        input_data.zone_configs,
+        input_data.window,
+        input_data.record,
+        _capped_period(input_data.record, simulation),
     )
 
 
