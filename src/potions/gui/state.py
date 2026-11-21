@@ -52,6 +52,7 @@ from potions.gui.data import (
     GuiInputData,
     GuiRunResults,
     PlotSelection,
+    SimulationPeriod,
     default_plot_mineral,
     default_plot_selection,
 )
@@ -69,7 +70,7 @@ GUI_STATE_FILENAME: Final[str] = "gui_state.json"
 # `potions.reactive_transport.network_file`).
 NETWORK_FILENAME: Final[str] = "network.yaml"
 # The version of the gui_state.json format written here.
-GUI_STATE_VERSION: Final[int] = 9
+GUI_STATE_VERSION: Final[int] = 10
 # The name of the session's abbreviated run-history file, kept in
 # the results directory: one JSON object per finished run (see
 # `append_run_history`).
@@ -82,15 +83,16 @@ MODE_HYDRO: Final[str] = "hydro"
 # The set of the valid run modes.
 VALID_MODES: Final[frozenset[str]] = frozenset({MODE_FULL, MODE_HYDRO})
 # The versions of the gui_state.json format accepted on restore:
-# the current one (9, the dock-layout blob), version 8 (the
-# maximized-window flag), version 7 (the run's network fingerprint),
-# version 6 (the date-based plotting window), version 5 (the selected
-# model's key), version 4 (the objective-table selection), version 3
-# (the time-series figure's selection list), version 2 (the last
-# version this GUI has written), and version 1 (the two-splitter
-# layout, whose splitter sizes are mapped onto the current one).
+# the current one (10, the simulation period), version 9 (the
+# dock-layout blob), version 8 (the maximized-window flag), version 7
+# (the run's network fingerprint), version 6 (the date-based plotting
+# window), version 5 (the selected model's key), version 4 (the
+# objective-table selection), version 3 (the time-series figure's
+# selection list), version 2 (a previous layout), and version 1 (the
+# two-splitter layout, whose splitter sizes are mapped onto the
+# current one).
 ACCEPTED_VERSIONS: Final[frozenset[int]] = frozenset(
-    {1, 2, 3, 4, 5, 6, 7, 8, GUI_STATE_VERSION}
+    {1, 2, 3, 4, 5, 6, 7, 8, 9, GUI_STATE_VERSION}
 )
 # The name pattern of the run directories `potions.result_saving`
 # creates: a zero-padded timestamp and, when two runs landed in the
@@ -161,6 +163,12 @@ class GuiState:
             placement, sizing, and tabbing); None means the session
             recorded no dock layout, which restores the window's
             default layout.
+        simulation: The simulation period the session scored: the
+            scored span's first and last days and the spin-up length
+            prepended to it; an absent field in a state file means a
+            state saved before the period was persisted, which
+            restores the record's default period. The window clamps a
+            recorded period to the record it is restored against.
     """
 
     csv_path: str | None
@@ -177,14 +185,16 @@ class GuiState:
     column_map: dict[str, str | None] | None = None
     window_maximized: bool = False
     dock_state: str | None = None
+    simulation: SimulationPeriod | None = None
 
     def to_dict(self) -> dict[str, object]:
         """
         The JSON-serializable form of the state.
 
-        The ``column_map`` key is present only when the session read
-        the record with an explicit mapping: its absence marks an
-        old-format state (a record read with auto-detected roles).
+        The ``column_map`` and ``simulation`` keys are present only
+        when the session recorded them: their absence marks an
+        old-format state (a record read with auto-detected roles, or
+        a period saved before period persistence existed).
 
         Returns:
             A plain dict (JSON-ready) with the state's fields.
@@ -232,6 +242,8 @@ class GuiState:
         }
         if self.column_map is not None:
             data["column_map"] = dict(self.column_map)
+        if self.simulation is not None:
+            data["simulation"] = self.simulation.to_dict()
         return data
 
     @classmethod
@@ -288,6 +300,7 @@ class GuiState:
             column_map=optional_column_map(data),
             window_maximized=optional_maximized(data),
             dock_state=optional_dock_state(data),
+            simulation=optional_simulation(data),
         )
 
 
@@ -896,6 +909,72 @@ def optional_column_map(
     return mapping
 
 
+def optional_simulation(
+    data: dict[str, object],
+) -> SimulationPeriod | None:
+    """
+    The optional ``simulation`` field of a gui_state.json mapping.
+
+    The value is the scored period the session ran with: the span's
+    first and last days as ISO date strings and the spin-up length in
+    days.  An absent (or null) field marks a state saved before the
+    period was persisted, which restores the record's default period.
+    No record validation applies here: a restored period is only ever
+    applied after the window clamps it into the record it restores
+    against.
+
+    Args:
+        data: The parsed JSON mapping.
+
+    Returns:
+        The field's period, or None when it is absent.
+
+    Raises:
+        ValueError: Raised when the field is present but is not a
+            mapping carrying ``start`` and ``end`` date strings and a
+            non-negative integer ``spinup_days``.
+    """
+    raw: object = data.get("simulation")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "gui_state.json 'simulation' must be a mapping with "
+            f"'start' and 'end' dates, got {type(raw).__name__}."
+        )
+
+    def date(key: str) -> pd.Timestamp:
+        entry: object = raw.get(key)
+        if entry is None:
+            raise ValueError(
+                f"gui_state.json simulation field {key!r} is required."
+            )
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"gui_state.json simulation field {key!r} is not a "
+                f"date: {entry!r}."
+            )
+        try:
+            return pd.Timestamp(entry)
+        except ValueError as err:
+            raise ValueError(
+                f"gui_state.json simulation field {key!r} is not a "
+                f"date: {entry!r}."
+            ) from err
+
+    spinup: object = raw.get("spinup_days")
+    if spinup is None:
+        spinup_days: int = 0
+    elif is_int(spinup) and isinstance(spinup, int) and spinup >= 0:
+        spinup_days = spinup
+    else:
+        raise ValueError(
+            "gui_state.json simulation field 'spinup_days' is not a "
+            f"non-negative integer: {spinup!r}."
+        )
+    return SimulationPeriod(date("start"), date("end"), spinup_days)
+
+
 def not_number(value: object) -> bool:
     """Whether a JSON value is not a (non-boolean) number."""
     return not isinstance(value, (int, float)) or isinstance(value, bool)
@@ -1224,6 +1303,10 @@ class SavedRun:
             base64 of the main window's ``saveState()``, restored via
             ``restoreState()``); None when the state predates the
             field or the run was saved without a state file.
+        simulation: The scored period the saved run used; None when
+            the state predates period persistence or the run was
+            saved without a state file, which leaves the restoring
+            window on that record's default period.
     """
 
     results: GuiRunResults
@@ -1242,6 +1325,7 @@ class SavedRun:
     column_map: dict[str, str | None] | None
     window_maximized: bool
     dock_state: str | None
+    simulation: SimulationPeriod | None = None
 # =============== #
 
 
@@ -1310,6 +1394,7 @@ def load_saved_run(run_dir: Path, input_data: GuiInputData) -> SavedRun:
             column_map=state.column_map,
             window_maximized=state.window_maximized,
             dock_state=state.dock_state,
+            simulation=state.simulation,
         )
 
     parsed: tuple[dict[str, float], str] = parse_saved_parameters(
@@ -1345,6 +1430,8 @@ def load_saved_run(run_dir: Path, input_data: GuiInputData) -> SavedRun:
         window_maximized=False,
         # A stateless run never recorded a dock layout.
         dock_state=None,
+        # A stateless run never recorded a scored period.
+        simulation=None,
     )
 
 

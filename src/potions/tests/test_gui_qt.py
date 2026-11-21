@@ -7201,9 +7201,11 @@ class TestSimulationPeriod:
     A parameter-panel edit re-derives the input data through the new
     period and drops the run and job state the old record produced;
     a period the record cannot support is rejected with the panel
-    restored; and a finished job whose outcome was computed on a
-    period the window has moved past is discarded like one from
-    another model.
+    restored; a finished job whose outcome was computed on a period
+    the window has moved past is discarded like one from another
+    model; and a restored saved run applies its recorded period,
+    clamped to the record (or replaced by the record's default when
+    it cannot be clamped).
     """
 
     def test_spinup_edit_rederives_the_record_and_clears_state(
@@ -7402,6 +7404,165 @@ class TestSimulationPeriod:
             assert win._line_search_state is None
             assert win._figure_panel.page_count() == page_count
             assert panel.param_values() == before_values
+        finally:
+            close_window(win)
+
+    @staticmethod
+    def _restore_window_with_period(
+        tmp_path: Path,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+        period: gui_data.SimulationPeriod | None,
+    ) -> tuple[gui_window.MainWindow, Path]:
+        """
+        Save a run whose state records `period` and reopen a window on it.
+
+        The run is written into `tmp_path` and the window is built from
+        the shipped record (`data_path` matching the saved state's
+        `csv_path`, the same gate the column mapping uses) so the
+        saved period applies.  A None period leaves the state's period
+        unrecorded.
+
+        Returns:
+            The opened window and the saved run's directory.
+        """
+        state = full_state(input_data)
+        if period is not None:
+            state = dataclasses.replace(state, simulation=period)
+        run_dir: Path = write_saved_run(tmp_path, input_data, state)
+        monkeypatch.chdir(tmp_path)
+        calls: list[np.ndarray] = []
+        monkeypatch.setattr(
+            gui_window,
+            "arr_to_results",
+            fake_results_factory(calls, input_data),
+        )
+        return (
+            gui_window.MainWindow(
+                input_data, data_path=str(gui_data.DEFAULT_CSV_PATH)
+            ),
+            run_dir,
+        )
+
+    def test_restore_clamps_a_period_past_the_record_end(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A saved scored span that ends past the record is clamped to
+        the record's end; its start and spin-up carry through and the
+        run arrays are re-derived for the effective period.
+        """
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2016-01-01"), pd.Timestamp("2030-01-01"), 180
+        )
+        win, run_dir = self._restore_window_with_period(
+            tmp_path, input_data, monkeypatch, period
+        )
+        try:
+            effective = win._input_data.simulation
+            assert effective.start == pd.Timestamp("2016-01-01")
+            assert effective.end == input_data.window[1]
+            assert effective.spinup_days == 180
+            assert win._param_panel.simulation() == effective
+            # The run window is the clamped scored span plus the
+            # spin-up, not the record the state was saved with.
+            scored_days: int = (
+                input_data.window[1] - pd.Timestamp("2016-01-01")
+            ).days + 1
+            assert len(win._input_data.forc.precip) == scored_days + 180
+            # The measured series is NaN over the warm-up and real
+            # over the scored span.
+            q_meas: pd.Series | None = win._input_data.q_meas
+            assert q_meas is not None
+            assert q_meas.iloc[:180].isna().all()
+            assert not q_meas.iloc[180:].isna().any()
+            # The saved run was restored, not re-run.
+            assert win._worker is None
+            assert_restored_dir(win, run_dir)
+        finally:
+            close_window(win)
+
+    def test_restore_period_outside_the_record_falls_back_to_default(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A saved scored span that lies entirely before the record (or
+        is inverted) cannot be clamped into it: the record's default
+        period takes over instead.
+        """
+        before = gui_data.SimulationPeriod(
+            pd.Timestamp("1990-01-01"), pd.Timestamp("1991-01-01"), 180
+        )
+        win, _run_dir = self._restore_window_with_period(
+            tmp_path, input_data, monkeypatch, before
+        )
+        try:
+            default: gui_data.SimulationPeriod = gui_data.default_simulation(
+                input_data.window
+            )
+            assert win._input_data.simulation == default
+            assert win._param_panel.simulation() == default
+        finally:
+            close_window(win)
+
+        inverted = gui_data.SimulationPeriod(
+            pd.Timestamp("2020-01-01"), pd.Timestamp("2016-01-01"), 180
+        )
+        win, _run_dir = self._restore_window_with_period(
+            tmp_path, input_data, monkeypatch, inverted
+        )
+        try:
+            assert win._input_data.simulation == default
+            assert win._param_panel.simulation() == default
+        finally:
+            close_window(win)
+
+    def test_restore_one_day_scored_span_is_kept(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A saved one-day scored span inside the record is preserved."""
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2018-05-05"), pd.Timestamp("2018-05-05"), 60
+        )
+        win, _run_dir = self._restore_window_with_period(
+            tmp_path, input_data, monkeypatch, period
+        )
+        try:
+            assert win._input_data.simulation == period
+            assert win._param_panel.simulation() == period
+            assert len(win._input_data.forc.precip) == 61
+        finally:
+            close_window(win)
+
+    def test_restore_without_a_recorded_period_uses_the_default(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A run saved without a period opens on the record's default."""
+        win, _run_dir = self._restore_window_with_period(
+            tmp_path, input_data, monkeypatch, None
+        )
+        try:
+            default: gui_data.SimulationPeriod = gui_data.default_simulation(
+                input_data.window
+            )
+            assert win._input_data.simulation == default
+            assert win._param_panel.simulation() == default
         finally:
             close_window(win)
 

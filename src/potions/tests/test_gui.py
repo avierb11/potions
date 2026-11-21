@@ -894,15 +894,15 @@ class TestGuiStateRoundTrip:
         state = full_state(input_data)
         restored = GuiState.from_dict(state.to_dict())
         assert restored == state
-        assert GUI_STATE_VERSION == 9
-        assert state.to_dict()["version"] == 9
+        assert GUI_STATE_VERSION == 10
+        assert state.to_dict()["version"] == 10
         # A state built without a dock layout restores with none
         # (the default layout).
         assert restored.dock_state is None
 
     def test_to_dict_shape(self, input_data: gui_data.GuiInputData) -> None:
         raw: dict[str, object] = full_state(input_data).to_dict()
-        assert raw["version"] == 9
+        assert raw["version"] == 10
         assert raw["csv_path"] == str(gui_data.DEFAULT_CSV_PATH)
         assert raw["model_key"] == "lateral_three_layer"
         param_values = as_dict(raw, "param_values")
@@ -1144,6 +1144,36 @@ class TestGuiStateRoundTrip:
         assert "column_map" not in raw
         assert GuiState.from_dict(raw).column_map is None
 
+    def test_state_simulation_roundtrip(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A saved period survives to_dict/from_dict exactly."""
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2016-01-01"), pd.Timestamp("2020-06-30"), 180
+        )
+        state = replace(full_state(input_data), simulation=period)
+        raw: dict[str, object] = state.to_dict()
+        simulation = as_dict(raw, "simulation")
+        assert simulation["start"] == "2016-01-01"
+        assert simulation["end"] == "2020-06-30"
+        assert simulation["spinup_days"] == 180
+        assert GuiState.from_dict(raw) == state
+
+        bare = full_state(input_data)
+        raw = bare.to_dict()
+        assert "simulation" not in raw
+        assert GuiState.from_dict(raw).simulation is None
+
+    def test_state_v9_without_simulation_accepted(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A version-9 state (no simulation field) reads with no period."""
+        raw: dict[str, object] = full_state(input_data).to_dict()
+        raw["version"] = 9
+        assert "simulation" not in raw
+        restored = GuiState.from_dict(raw)
+        assert restored.simulation is None
+
 
 class TestSavedRunModelKey:
     """The model key a saved run was produced with."""
@@ -1195,7 +1225,7 @@ class TestFromDictErrors:
         [
             (
                 {"version": 99},
-                "Unsupported gui_state.json version 99 (expected [1, 2, 3, 4, 5, 6, 7, 8, 9]).",
+                "Unsupported gui_state.json version 99 (expected [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).",
             ),
             (
                 {"csv_path": 12},
@@ -1540,6 +1570,52 @@ class TestFromDictErrors:
             "column name or null, got 'precip': 3."
         )
 
+    def test_state_bad_simulation_rejected(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A malformed simulation mapping produces its documented message."""
+        raw = self._base(input_data)
+        raw["simulation"] = "x"
+        with pytest.raises(ValueError) as excinfo:
+            GuiState.from_dict(raw)
+        assert (
+            str(excinfo.value)
+            == "gui_state.json 'simulation' must be a mapping with "
+            "'start' and 'end' dates, got str."
+        )
+
+        raw = self._base(input_data)
+        raw["simulation"] = {"start": "2016-01-01"}
+        with pytest.raises(ValueError) as excinfo:
+            GuiState.from_dict(raw)
+        assert (
+            str(excinfo.value)
+            == "gui_state.json simulation field 'end' is required."
+        )
+
+        raw = self._base(input_data)
+        raw["simulation"] = {"start": "2016-01-01", "end": 12}
+        with pytest.raises(ValueError) as excinfo:
+            GuiState.from_dict(raw)
+        assert (
+            str(excinfo.value)
+            == "gui_state.json simulation field 'end' is not a date: 12."
+        )
+
+        raw = self._base(input_data)
+        raw["simulation"] = {
+            "start": "2016-01-01",
+            "end": "2020-06-30",
+            "spinup_days": -3,
+        }
+        with pytest.raises(ValueError) as excinfo:
+            GuiState.from_dict(raw)
+        assert (
+            str(excinfo.value)
+            == "gui_state.json simulation field 'spinup_days' is not a "
+            "non-negative integer: -3."
+        )
+
 
 class TestReadGuiState:
     """File-level reads: absent, malformed, and valid."""
@@ -1560,7 +1636,7 @@ class TestReadGuiState:
         assert (
             stderr
             == f"Could not restore the GUI state from {state_path}: "
-            f"Unsupported gui_state.json version 99 (expected [1, 2, 3, 4, 5, 6, 7, 8, 9]).\n"
+            f"Unsupported gui_state.json version 99 (expected [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).\n"
         )
 
     def test_top_level_not_object(
@@ -1581,7 +1657,7 @@ class TestReadGuiState:
         path: Path = write_gui_state(tmp_path, full_state(input_data))
         assert path == tmp_path / "gui_state.json"
         text: str = path.read_text()
-        assert text.startswith("{\n  \"version\": 9,")
+        assert text.startswith("{\n  \"version\": 10,")
         assert text.endswith("\n")
 
 
@@ -1755,6 +1831,23 @@ class TestLoadSavedRunFullState:
         assert saved.splitter_sizes == state.splitter_sizes
         assert saved.save_history is False
         assert saved.window_maximized is False
+        # A run saved without a period restores with none: the window
+        # applies that record's default.
+        assert saved.simulation is None
+
+    def test_restore_simulation(
+        self, tmp_path: Path, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A run saved with a period carries it back out of gui_state.json."""
+        period = gui_data.SimulationPeriod(
+            pd.Timestamp("2016-01-01"), pd.Timestamp("2020-06-30"), 180
+        )
+        state = replace(full_state(input_data), simulation=period)
+        run_dir = write_saved_run(tmp_path, input_data, state)
+
+        saved = load_saved_run(run_dir, input_data)
+        assert saved.restore_note is None
+        assert saved.simulation == period
 
     def test_results_reconstructed(self, tmp_path: Path, input_data: gui_data.GuiInputData) -> None:
         run_dir = write_saved_run(tmp_path, input_data, full_state(input_data))
@@ -1841,6 +1934,9 @@ class TestLoadSavedRunLegacy:
         assert saved.splitter_sizes is None
         assert saved.save_history is False
         assert saved.window_maximized is False
+        # A stateless run has no recorded period: the window applies
+        # that record's default.
+        assert saved.simulation is None
         # The stateless restore's selection follows the record: the
         # record-derived defaults plus the record's forcing span as
         # the plotting window (the default window otherwise).

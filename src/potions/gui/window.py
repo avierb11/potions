@@ -193,6 +193,7 @@ from potions.gui.data import (
     arr_to_model,
     arr_to_results,
     default_plot_selection,
+    default_simulation,
     fingerprint_network,
     load_input_data,
     prefill_mapping,
@@ -412,6 +413,39 @@ def clamped_geometry(requested: QRect, available: QRect) -> QRect:
     return QRect(x, y, width, height)
 
 
+def _clamp_simulation(
+    period: SimulationPeriod,
+    window: tuple[pd.Timestamp, pd.Timestamp],
+) -> SimulationPeriod:
+    """
+    Fit a saved simulation period into a record's forcing span.
+
+    A period whose scored span lies inside the record keeps its dates
+    (a one-day span is legitimate); a span that reaches past one of
+    the record's ends is pulled back to that edge.  A period the
+    record cannot hold at all — one whose span lies entirely outside
+    the record, or one whose clamped end falls before its clamped
+    start — has no scored span this record can support, so the
+    record's default period stands in.  The result always validates
+    against the record (see `potions.gui.data.validate_simulation`).
+
+    Args:
+        period: The period a saved run recorded.
+        window: The record's forcing span: its first and last day.
+
+    Returns:
+        The period clamped into the record, or the record's default
+        period when it cannot be clamped into it.
+    """
+    if period.end < window[0] or period.start > window[1]:
+        return default_simulation(window)
+    start: pd.Timestamp = max(period.start, window[0])
+    end: pd.Timestamp = min(period.end, window[1])
+    if end < start:
+        return default_simulation(window)
+    return SimulationPeriod(start, end, period.spinup_days)
+
+
 def decode_dock_state(encoded: str | None) -> QByteArray | None:
     """
     Decode a saved ``dock_state`` string into a `restoreState` argument.
@@ -576,6 +610,10 @@ class HistoryItem:
             a saved run, whose mode comes from its saved state.
         model_key: The key of the model spec the run used; the
             history dropdown lists only the current model's runs.
+        simulation: The scored period the run used (in memory only:
+            entries rebuilt from saved run directories carry None,
+            since restoring one through the dropdown applies
+            parameters and results, not periods).
     """
 
     label: str
@@ -584,6 +622,7 @@ class HistoryItem:
     results: GuiRunResults | None
     mode: str | None
     model_key: str = DEFAULT_MODEL_KEY
+    simulation: SimulationPeriod | None = None
 
 
 # The fingerprint of the default network; None until first use, so
@@ -3047,7 +3086,13 @@ class MainWindow(QMainWindow):
         only when the run's record is the window's current one (a
         path mismatch means the session's data did not come from
         that run, so the mapping is ignored, not forced) — the
-        session's column mapping.
+        session's column mapping and the run's scored period.  The
+        saved period is clamped into the record it restores against
+        (a period the record cannot hold falls back to that
+        record's default); applying it re-derives the run arrays
+        and sets the panel's period controls before the shared
+        apply, so the restored parameters and results are seen
+        through the period that produced them.
         """
         # The checked cells are restored before the shared apply, so
         # the results refresh that follows intersects them with the
@@ -3065,6 +3110,26 @@ class MainWindow(QMainWindow):
         # them, but the dock layout (its successor) arrives with the
         # v9 `dock_state`.
         self._pending_dock_state = decode_dock_state(saved.dock_state)
+        # The scored period travels with the record it was saved
+        # from, under the same gate as the column mapping below: a
+        # run saved on another record must not move this window's
+        # span.  A state that recorded no period (or predates period
+        # persistence) restores the record's default; an effective
+        # period the window does not already run re-derives the run
+        # arrays, so the shared apply's parameter bounds and results
+        # line up with the period that produced them.
+        if saved.csv_path == self._data_path:
+            effective: SimulationPeriod = _clamp_simulation(
+                saved.simulation
+                if saved.simulation is not None
+                else default_simulation(self._input_data.window),
+                self._input_data.window,
+            )
+            if effective != self._input_data.simulation:
+                self._input_data = rederive_input_data(
+                    self._input_data, effective
+                )
+            self._param_panel.set_simulation(effective)
         self._apply_history_entry(
             saved.param_values,
             saved.param_bounds,
@@ -4242,6 +4307,7 @@ class MainWindow(QMainWindow):
             results=self._results,
             mode=mode,
             model_key=self._input_data.spec.key,
+            simulation=self._input_data.simulation,
         )
         session_entries: list[HistoryItem] = [
             entry for entry in self._history_items if entry.run_dir is None
@@ -5257,6 +5323,9 @@ class MainWindow(QMainWindow):
             dock_state=base64.b64encode(bytes(self.saveState())).decode(
                 "ascii"
             ),
+            # The resolved period, always recorded: a session that
+            # used the record's default still states it explicitly.
+            simulation=self._input_data.simulation,
         )
         write_gui_state(run_dir, state)
         figure_paths: list[Path] = self._figure_panel.save_pages(
