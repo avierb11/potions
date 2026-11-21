@@ -4289,8 +4289,10 @@ class FakeRunSession:
         *,
         evaluate: Callable[[np.ndarray, str], gui_data.GuiRunResults],
         gate_path: Path | None = None,
+        simulation: gui_data.SimulationPeriod | None = None,
     ) -> None:
         self.csv_path: str = csv_path
+        self.simulation: gui_data.SimulationPeriod | None = simulation
         self.batches: list[list[np.ndarray]] = []
         self.closed: bool = False
         self._evaluate: Callable[
@@ -4372,11 +4374,15 @@ def patch_pool_sessions(
         model_key: str = "",
         network: object = None,
         column_map: dict[str, str | None] | None = None,
+        simulation: gui_data.SimulationPeriod | None = None,
         workers: int | None = None,
         stall_timeout: float = 0.0,
     ) -> FakeRunSession:
         session: FakeRunSession = FakeRunSession(
-            csv_path, evaluate=evaluate, gate_path=gate_path
+            csv_path,
+            evaluate=evaluate,
+            gate_path=gate_path,
+            simulation=simulation,
         )
         sessions.append(session)
         return session
@@ -6729,6 +6735,72 @@ class TestCalibration:
         assert steps == [(0, 7), (1, 7), (2, 7)]
         assert lines[0].startswith("generation 1/7")
 
+    def test_outcome_carries_the_period(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        Both outcome shapes carry the simulation period of the data
+        the job ran, so the window can tell a finished calibration
+        from one the moved period has superseded.
+        """
+        period: gui_data.SimulationPeriod = dataclasses.replace(
+            input_data.simulation, spinup_days=150
+        )
+        data: gui_data.GuiInputData = dataclasses.replace(
+            input_data, simulation=period
+        )
+        model_class = data.spec.model_class
+        num_hydro: int = model_class.get_num_hydro_parameters()
+        all_names: tuple[str, ...] = tuple(data.bounds)[:num_hydro]
+        x: np.ndarray = midpoint_vector(data)
+        bounds: dict[str, tuple[float, float]] = {
+            name: (float(x[index]), float(x[index]))
+            for index, name in enumerate(all_names)
+        }
+        bounds[all_names[0]] = (float(x[0]) - 0.1, float(x[0]) + 0.1)
+        hydro, _rt = synthetic_results(input_data)
+
+        worker: gui_calibration.CalibrationWorker = (
+            gui_calibration.CalibrationWorker(
+                x,
+                data,
+                bounds,
+                ["Streamflow: KGE"],
+                gui_calibration.CalibrationSettings(
+                    generations=2, population_size=5, polish=False
+                ),
+                data.spec.key,
+            )
+        )
+
+        def fake_calibration(cls: type, /, **kwargs: object) -> tuple[object, object, object]:
+            return (
+                {all_names[0]: float(x[0]) + 0.05},
+                hydro,
+                SimpleNamespace(fun=-2.5, nfev=7),
+            )
+
+        monkeypatch.setattr(
+            model_class, "simple_calibration", classmethod(fake_calibration)
+        )
+        outcome = worker._compute()
+        assert outcome.error is None
+        assert outcome.simulation == period
+
+        def failing_calibration(cls: type, /, **kwargs: object) -> tuple[object, object, object]:
+            raise RuntimeError("optimizer exploded")
+
+        monkeypatch.setattr(
+            model_class, "simple_calibration", classmethod(failing_calibration)
+        )
+        failed = worker._compute()
+        assert failed.error is not None
+        assert "optimizer exploded" in failed.error
+        assert failed.simulation == period
+
     def test_window_runs_adopts_and_saves(
         self,
         qapp: QApplication,
@@ -7118,6 +7190,218 @@ class TestModelSelection:
             saved = read_gui_state(run_dir)
             assert saved is not None
             assert saved.model_key == "hbv"
+        finally:
+            close_window(win)
+
+
+class TestSimulationPeriod:
+    """
+    The window's simulation-period plumbing.
+
+    A parameter-panel edit re-derives the input data through the new
+    period and drops the run and job state the old record produced;
+    a period the record cannot support is rejected with the panel
+    restored; and a finished job whose outcome was computed on a
+    period the window has moved past is discarded like one from
+    another model.
+    """
+
+    def test_spinup_edit_rederives_the_record_and_clears_state(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        Shortening the spin-up box re-derives the record through the
+        new period and drops the results the old record produced.
+
+        Auto-run is switched off first so the cleared state stays
+        cleared for the assertions.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump()
+            win._auto_run_action.setChecked(False)
+
+            win._param_panel._sim_spinup_spin.setValue(400)
+            pump()
+
+            assert win._input_data.simulation.spinup_days == 400
+            # The run window is the record plus the new warm-up spill.
+            assert len(win._input_data.forc.precip) == len(input_data.record) + 400
+            assert win._results is None
+            assert win._gradient_state is None
+            assert win._line_search_state is None
+            assert win._param_panel.simulation().spinup_days == 400
+        finally:
+            close_window(win)
+
+    def test_period_outside_the_record_is_rejected(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A period the record cannot support is reported in the status
+        line, leaves the window's data and period untouched, and
+        restores the panel's controls to the period still in force.
+
+        The panel is first moved out of agreement with the window
+        (with signals blocked, so only the explicit handler call
+        below sees it); the rejection must bring it back.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump()
+            win._auto_run_action.setChecked(False)
+
+            current: gui_data.SimulationPeriod = win._input_data.simulation
+            spin = win._param_panel._sim_spinup_spin
+            spin.blockSignals(True)
+            spin.setValue(120)
+            spin.blockSignals(False)
+
+            bad: gui_data.SimulationPeriod = dataclasses.replace(
+                current,
+                start=current.start - pd.Timedelta(days=90),
+            )
+            win._on_simulation_changed(bad)
+            pump()
+
+            assert "Invalid simulation period" in win._status_label.text()
+            assert win._input_data.simulation == current
+            assert len(win._input_data.forc.precip) == len(input_data.forc.precip)
+            assert win._param_panel.simulation() == current
+        finally:
+            close_window(win)
+
+    def test_gradient_outcome_from_another_period_is_discarded(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A gradient outcome computed on a superseded period never
+        reaches the gradient state."""
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            outcome = gui_window.GradientOutcome(
+                error=None,
+                table=pd.DataFrame({"x": [1.0]}),
+                base_results=None,
+                base_x=win._current_x(),
+                mode=MODE_FULL,
+                csv_path=tmp_path / "gradient.csv",
+                elapsed_seconds=1.0,
+                model_key=win._input_data.spec.key,
+                simulation=dataclasses.replace(
+                    win._input_data.simulation, spinup_days=365
+                ),
+            )
+            win._on_finished_gradient(outcome)
+
+            assert win._gradient_state is None
+            assert win._gradients_action.isEnabled()
+            assert win._line_search_action.isEnabled()
+        finally:
+            close_window(win)
+
+    def test_line_search_outcome_from_another_period_is_discarded(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A line-search outcome computed on a superseded period
+        adopts nothing and adds no page."""
+        from ..gui.line_search import write_line_search_csv
+
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump()
+            page_count: int = win._figure_panel.page_count()
+            panel: gui_param_panel.ParamPanel = win._param_panel
+            before_values: dict[str, float] = panel.param_values()
+
+            # A rising profile with an off-base best point: applied,
+            # it would add a page and adopt the shifted parameter.
+            keys: list[str] = list(panel.current_bounds())
+            lo, hi = panel.current_bounds()[keys[0]]
+            step: float = 10.0 ** (-bound_decimals(lo, hi))
+            x_best: np.ndarray = np.array(win._current_x())
+            x_best[0] += 2.0 * step
+            t_points: np.ndarray = np.linspace(-0.5, 0.5, 25)
+            t_points[int(np.argmin(np.abs(t_points)))] = 0.0
+            values: np.ndarray = 0.9 + 0.01 * t_points
+            profile: pd.DataFrame = pd.DataFrame(
+                {"value": values, "Streamflow: KGE": values},
+                index=t_points,
+            )
+            alt_hydro, alt_rt = synthetic_results(input_data)
+            outcome = gui_window.LineSearchOutcome(
+                error=None,
+                profile=profile,
+                x_best=x_best,
+                best_results=gui_data.GuiRunResults(alt_hydro, alt_rt),
+                csv_path=write_line_search_csv(profile),
+                terms=["Streamflow: KGE"],
+                mode=win._current_mode(),
+                model_key=model_specs.DEFAULT_MODEL_KEY,
+                elapsed_seconds=3.0,
+                failed_points=0,
+                total_points=25,
+                simulation=dataclasses.replace(
+                    win._input_data.simulation, spinup_days=365
+                ),
+            )
+            win._on_finished_line_search(outcome)
+            pump()
+
+            assert win._line_search_state is None
+            assert win._figure_panel.page_count() == page_count
+            assert panel.param_values() == before_values
         finally:
             close_window(win)
 
@@ -8518,6 +8802,7 @@ class TestLoadData:
             win._column_map = expected_map
 
             real_load = gui_data.load_input_data
+            carried_period: gui_data.SimulationPeriod = win._input_data.simulation
             reloads: list[dict[str, object]] = []
 
             def spy_load(
@@ -8525,6 +8810,7 @@ class TestLoadData:
                 model_key: str,
                 network: pt.ReactionNetwork | None,
                 column_map: dict[str, str | None] | None = None,
+                simulation: gui_data.SimulationPeriod | None = None,
             ) -> gui_data.GuiInputData:
                 reloads.append(
                     {
@@ -8532,6 +8818,7 @@ class TestLoadData:
                         "model_key": model_key,
                         "network": network,
                         "column_map": column_map,
+                        "simulation": simulation,
                     }
                 )
                 return real_load(
@@ -8539,6 +8826,7 @@ class TestLoadData:
                     model_key=model_key,
                     network=network,
                     column_map=column_map,
+                    simulation=simulation,
                 )
 
             monkeypatch.setattr(gui_window, "load_input_data", spy_load)
@@ -8553,6 +8841,7 @@ class TestLoadData:
             assert reloads[0]["model_key"] == "three_layer"
             assert reloads[0]["network"] is win._network
             assert reloads[0]["column_map"] is expected_map
+            assert reloads[0]["simulation"] == carried_period
             assert win._input_data.spec.key == "three_layer"
             assert win._data_path == str(path)
             assert win._column_map is expected_map
@@ -8566,6 +8855,7 @@ class TestLoadData:
             assert len(reloads) == 1
             assert reloads[0]["model_key"] == "three_layer"
             assert reloads[0]["column_map"] is expected_map
+            assert reloads[0]["simulation"] == carried_period
             assert reloads[0]["network"] is win._network
             carbon_fingerprint: str = gui_data.fingerprint_network(
                 get_carbon_network()

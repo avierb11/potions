@@ -268,6 +268,7 @@ def init_worker(
     model_key: str,
     network: pt.ReactionNetwork | None = None,
     column_map: dict[str, str | None] | None = None,
+    simulation: gui_data.SimulationPeriod | None = None,
 ) -> None:
     """
     Pool initializer: load the input data once per worker process.
@@ -302,6 +303,9 @@ def init_worker(
             The role-to-column mapping the worker's record is read
             with; the roles are auto-detected when None (the shipped
             record always is).
+        simulation:
+            The simulation period the worker's record is sliced to;
+            the whole record is loaded when None.
     """
     global INPUT_DATA, INIT_ERROR
     heartbeat.value = time.monotonic()
@@ -312,6 +316,7 @@ def init_worker(
             model_key=model_key,
             network=network,
             column_map=column_map,
+            simulation=simulation,
         )
         INIT_ERROR = None
     except Exception as err:
@@ -372,13 +377,15 @@ class ModelRunSession:
         model_key: str = DEFAULT_MODEL_KEY,
         network: pt.ReactionNetwork | None = None,
         column_map: dict[str, str | None] | None = None,
+        simulation: gui_data.SimulationPeriod | None = None,
         workers: int | None = None,
         stall_timeout: float = DEFAULT_STALL_TIMEOUT,
     ) -> None:
         """
         Start the session's pool: ``workers`` processes, each loading
         the record at ``csv_path`` for ``model_key`` (bound to
-        ``network`` and read with ``column_map``) in its initializer.
+        ``network``, read with ``column_map``, and sliced to
+        ``simulation``) in its initializer.
 
         Args:
             csv_path:
@@ -392,6 +399,9 @@ class ModelRunSession:
             column_map:
                 The role-to-column mapping for the record; the roles
                 are auto-detected when None.
+            simulation:
+                The simulation period every worker's record is sliced
+                to; the whole record is loaded when None.
             workers:
                 Number of worker processes; defaults to the CPU count.
             stall_timeout:
@@ -400,7 +410,7 @@ class ModelRunSession:
         self._pool: HeartbeatPool = HeartbeatPool(
             run_one_task,
             init_worker,
-            (csv_path, model_key, network, column_map),
+            (csv_path, model_key, network, column_map, simulation),
             workers,
             stall_timeout,
         )

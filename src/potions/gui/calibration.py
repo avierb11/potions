@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from potions.gui.data import GuiInputData, GuiRunResults
+from potions.gui.data import GuiInputData, GuiRunResults, SimulationPeriod
 from potions.hydro_model import HydrologicalModel
 
 # ==== Constants ==== #
@@ -101,6 +101,9 @@ class CalibrationOutcome:
             optimizer reported; zero on failure.
         elapsed_seconds: The wall-clock duration of the job.
         model_key: The key of the model spec the job ran.
+        simulation: The simulation period the job's record was
+            sliced to; the window discards an outcome from another
+            period.
     """
 
     error: str | None
@@ -111,6 +114,7 @@ class CalibrationOutcome:
     evaluations: int
     elapsed_seconds: float
     model_key: str
+    simulation: SimulationPeriod | None = None
 
 
 class CalibrationWorker(QThread):
@@ -255,6 +259,7 @@ class CalibrationWorker(QThread):
                 evaluations=int(getattr(opt_res, "nfev", 0)),
                 elapsed_seconds=time.perf_counter() - started,
                 model_key=self._model_key,
+                simulation=self._input_data.simulation,
             )
         except Exception as err:
             return CalibrationOutcome(
@@ -266,6 +271,7 @@ class CalibrationWorker(QThread):
                 evaluations=0,
                 elapsed_seconds=time.perf_counter() - started,
                 model_key=self._model_key,
+                simulation=self._input_data.simulation,
             )
 
 

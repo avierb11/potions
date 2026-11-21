@@ -4793,6 +4793,7 @@ class SessionRecorder:
         model_key: str = model_specs.DEFAULT_MODEL_KEY,
         network: pt.ReactionNetwork | None = None,
         column_map: dict[str, str | None] | None = None,
+        simulation: gui_data.SimulationPeriod | None = None,
         workers: int | None = None,
         stall_timeout: float = 600.0,
     ) -> None:
@@ -4800,6 +4801,7 @@ class SessionRecorder:
         self.model_key: str = model_key
         self.network: pt.ReactionNetwork | None = network
         self.column_map: dict[str, str | None] | None = column_map
+        self.simulation: gui_data.SimulationPeriod | None = simulation
         self.workers: int | None = workers
         self.closed: bool = False
         self.map_calls: list[list[np.ndarray]] = []
@@ -4810,6 +4812,7 @@ class SessionRecorder:
                 model_key=model_key,
                 network=network,
                 column_map=column_map,
+                simulation=simulation,
             )
             self.init_error: str | None = None
         except Exception as err:
@@ -4872,6 +4875,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             return input_data
 
@@ -4914,6 +4918,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             return input_data
 
@@ -4956,6 +4961,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             raise RuntimeError("missing csv")
 
@@ -4984,6 +4990,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             with log_file.open("a", encoding="utf-8") as handle:
                 handle.write(f"{csv_path}\n")
@@ -5029,6 +5036,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             return input_data
 
@@ -5069,6 +5077,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             seen.append(model_key)
             return input_data
@@ -5104,6 +5113,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             seen.append(network)
             return input_data
@@ -5143,6 +5153,7 @@ class TestModelPool:
             model_key: str = model_specs.DEFAULT_MODEL_KEY,
             network: pt.ReactionNetwork | None = None,
             column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
         ) -> gui_data.GuiInputData:
             seen.append(model_key)
             return input_data
@@ -5161,6 +5172,54 @@ class TestModelPool:
         )
 
         assert seen == [model_specs.DEFAULT_MODEL_KEY]
+
+    def test_map_model_runs_threads_the_simulation_period(
+        self,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The simulation period reaches the session's constructor and
+        the initializer's record load, so a pooled batch runs the
+        window the caller selected."""
+        seen: list[gui_data.SimulationPeriod | None] = []
+
+        def fake_load(
+            csv_path: Path,
+            model_key: str = model_specs.DEFAULT_MODEL_KEY,
+            network: pt.ReactionNetwork | None = None,
+            column_map: dict[str, str | None] | None = None,
+            simulation: gui_data.SimulationPeriod | None = None,
+        ) -> gui_data.GuiInputData:
+            seen.append(simulation)
+            return input_data
+
+        def fake_run(
+            point: np.ndarray, data: gui_data.GuiInputData
+        ) -> gui_data.GuiRunResults:
+            return marker_results(data, point, hydro_only=True)
+
+        period: gui_data.SimulationPeriod = gui_data.SimulationPeriod(
+            start=pd.Timestamp("2016-01-01"),
+            end=pd.Timestamp("2020-12-31"),
+            spinup_days=100,
+        )
+
+        monkeypatch.setattr(gui_data, "load_input_data", fake_load)
+        monkeypatch.setattr(gui_data, "arr_to_hydro_results", fake_run)
+        monkeypatch.setattr(model_pool, "ModelRunSession", SessionRecorder)
+
+        model_pool.map_model_runs(
+            [np.array([1.0])],
+            MODE_HYDRO,
+            "unused.csv",
+            workers=1,
+            simulation=period,
+        )
+
+        # The exact period object arrives at the session and through
+        # it at the initializer's load.
+        assert SessionRecorder.instances[0].simulation is period
+        assert seen == [period]
 
 
 class TestModelSpecs:

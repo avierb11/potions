@@ -1011,10 +1011,10 @@ class TestDefaultPlotSelectionWindow:
 
 
 class TestWorkerPoolPlumbing:
-    """The pool's initializer and phase runner carry the column map
-    into the record loader: a mapped record loads in a worker exactly
-    as it does in the parent, and a failed load reports through the
-    pool's error-string contract."""
+    """The pool's initializer and phase runner carry the column map and
+    the simulation period into the record loader: a mapped or sliced
+    record loads in a worker exactly as it does in the parent, and a
+    failed load reports through the pool's error-string contract."""
 
     def test_init_worker_with_map(self, tmp_path: Path) -> None:
         """An xlsx whose columns only resolve through a map loads in
@@ -1090,6 +1090,44 @@ class TestWorkerPoolPlumbing:
             "ValueError: The column map points the role 'q_meas' at "
             "the column 'nope'"
         )
+
+    def test_init_worker_with_simulation(self, tmp_path: Path) -> None:
+        """A simulation period handed to the initializer loads the
+        record sliced to the run window it describes: the warm-up
+        days carry NaN measurements and the scored span carries the
+        record's own."""
+        index: pd.DatetimeIndex = pd.date_range("2020-01-01", periods=10)
+        path: Path = tmp_path / "sim_period.csv"
+        forcing_frame(index, with_streamflow=True).to_csv(path, index=False)
+
+        period: gui_data.SimulationPeriod = gui_data.SimulationPeriod(
+            start=pd.Timestamp("2020-01-04"),
+            end=pd.Timestamp("2020-01-08"),
+            spinup_days=3,
+        )
+        try:
+            proc_pool.init_worker(
+                SimpleNamespace(value=0.0),
+                str(path),
+                model_specs.DEFAULT_MODEL_KEY,
+                simulation=period,
+            )
+            assert proc_pool.INIT_ERROR is None
+            loaded: gui_data.GuiInputData | None = proc_pool.INPUT_DATA
+            assert loaded is not None
+            assert loaded.simulation == period
+            q_meas: pd.Series | None = loaded.q_meas
+            assert q_meas is not None
+            # 2020-01-01 .. 2020-01-08 (the whole warm-up plus the
+            # scored span): 8 rows, the 3 warm-up days NaN, then the
+            # record's own measurements for the scored days.
+            assert len(q_meas) == 8
+            assert q_meas.iloc[:3].isna().all()
+            assert list(q_meas.iloc[3:]) == [3.0, 4.0, 5.0, 6.0, 7.0]
+        finally:
+            # In-process init leaves the module globals set.
+            proc_pool.INPUT_DATA = None
+            proc_pool.INIT_ERROR = None
 
     def test_map_model_runs_default_unchanged(self) -> None:
         """A phase on the bundled record (no map, hydro mode, one

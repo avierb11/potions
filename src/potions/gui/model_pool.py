@@ -48,6 +48,7 @@ def map_model_runs(
     model_key: str = DEFAULT_MODEL_KEY,
     network: pt.ReactionNetwork | None = None,
     column_map: dict[str, str | None] | None = None,
+    simulation: gui_data.SimulationPeriod | None = None,
 ) -> list[gui_data.GuiRunResults | str]:
     """
     Run a batch of parameter points in a heartbeat-guarded worker pool.
@@ -91,6 +92,10 @@ def map_model_runs(
             The role-to-column mapping every worker's record is read
             with; the roles are auto-detected when None.
 
+        simulation:
+            The simulation period every worker's record is sliced to;
+            the whole record is loaded when None.
+
     Returns:
         One entry per input point, in input order: the point's
         ``GuiRunResults``, or an ``"ExceptionType: message"`` string
@@ -112,7 +117,7 @@ def map_model_runs(
     if not points:
         return []
     session: ModelRunSession = ModelRunSession(
-        csv_path, model_key, network, column_map, workers
+        csv_path, model_key, network, column_map, simulation, workers
     )
     try:
         return session.map(points, mode, on_result)

@@ -34,7 +34,7 @@ from potions.gui.proc_pool import (
     ModelRunSession,
     ModelRunStalledError,
 )
-from potions.gui.state import MODE_FULL
+from potions.gui.state import MODE_FULL, MODE_HYDRO
 
 FORKSERVER_AVAILABLE: bool = "forkserver" in multiprocessing.get_all_start_methods()
 pytestmark = pytest.mark.skipif(
@@ -103,6 +103,34 @@ def sentinel_task(index_and_arg: tuple[int, Any]) -> tuple[int, float]:
 def input_data() -> gui_data.GuiInputData:
     """The package's own East River input data (the app's default)."""
     return gui_data.load_input_data(gui_data.DEFAULT_CSV_PATH)
+
+
+def synthetic_forcing_csv(path: Path, start: str, days: int) -> Path:
+    """Write a complete daily forcing record (integer streamflow) and
+    return its path, for tests that run the real model on a small
+    synthetic record."""
+    index: pd.DatetimeIndex = pd.date_range(start, periods=days)
+    frame: pd.DataFrame = pd.DataFrame(
+        {
+            "date": index.strftime("%Y-%m-%d"),
+            "precip": np.ones(days),
+            "temp": np.full(days, 5.0),
+            "pet": np.full(days, 2.0),
+            "q_meas": np.arange(days, dtype=float),
+        }
+    )
+    frame.to_csv(path, index=False)
+    return path
+
+
+def midpoint_vector(input_data: gui_data.GuiInputData) -> np.ndarray:
+    """The parameter vector at every bound's midpoint."""
+    return np.array(
+        [
+            0.5 * (lo + hi)
+            for lo, hi in input_data.bounds.values()
+        ]
+    )
 
 
 def picklable_payload(
@@ -296,6 +324,52 @@ class TestModelRunSession:
             assert session.map([], MODE_FULL) == []
         finally:
             session.close()
+
+    def test_session_runs_the_simulation_period(self, tmp_path: Path) -> None:
+        """
+        A session handed a simulation period runs the model over the
+        whole integration window the period describes.
+
+        A 40-day synthetic record, a 20-day scored span, and 15
+        spin-up days: the warm-up spills 5 days before the record's
+        first day (covered by the loader's backward copy), and the
+        hydro simulation the children return covers exactly
+        2019-12-27 .. 2020-01-30 — 35 days — with finite objectives
+        (the measured series are NaN over the warm-up, so the scores
+        rest on the scored span alone).
+        """
+        path: Path = synthetic_forcing_csv(
+            tmp_path / "record.csv", "2020-01-01", 40
+        )
+        period: gui_data.SimulationPeriod = gui_data.SimulationPeriod(
+            start=pd.Timestamp("2020-01-11"),
+            end=pd.Timestamp("2020-01-30"),
+            spinup_days=15,
+        )
+        reference: gui_data.GuiInputData = gui_data.load_input_data(path)
+        session: ModelRunSession = ModelRunSession(
+            str(path),
+            DEFAULT_MODEL_KEY,
+            simulation=period,
+            workers=1,
+        )
+        try:
+            payloads: list[gui_data.GuiRunResults | str] = session.map(
+                [midpoint_vector(reference)], MODE_HYDRO
+            )
+        finally:
+            session.close()
+
+        assert len(payloads) == 1
+        payload = payloads[0]
+        assert not isinstance(payload, str), payload
+        simulation: pd.DataFrame = payload.hydro.simulation
+        assert len(simulation.index) == 35
+        assert simulation.index[0] == pd.Timestamp("2019-12-27")
+        assert simulation.index[-1] == pd.Timestamp("2020-01-30")
+        assert np.isfinite(
+            payload.hydro.objective_functions.to_numpy(dtype=float)
+        ).all()
 
 
 class TestPicklability:

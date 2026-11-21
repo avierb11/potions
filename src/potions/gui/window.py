@@ -188,6 +188,7 @@ from potions.gui.data import (
     GuiInputData,
     GuiRunResults,
     PlotSelection,
+    SimulationPeriod,
     arr_to_hydro_results,
     arr_to_model,
     arr_to_results,
@@ -195,6 +196,7 @@ from potions.gui.data import (
     fingerprint_network,
     load_input_data,
     prefill_mapping,
+    rederive_input_data,
 )
 from potions.gui.data_dialog import ColumnMappingDialog
 from potions.gui.figure_panel import FigureDock, FigurePanel
@@ -787,6 +789,9 @@ class GradientOutcome:
             it ran).  Always zero on a failed job.
         model_key: The key of the model spec the job ran; the window
             discards an outcome from another model.
+        simulation: The simulation period the job's record was
+            sliced to; the window discards an outcome from another
+            period.
     """
 
     error: str | None
@@ -799,6 +804,7 @@ class GradientOutcome:
     model_key: str
     failed_points: int = 0
     total_points: int = 0
+    simulation: SimulationPeriod | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -879,6 +885,8 @@ class GradientWorker(QThread):
         model_key: The key of the model spec the job runs.
         column_map: The record's role → column mapping; None for
             an auto-detected record.
+        simulation: The simulation period the job's record is
+            sliced to; the whole record is loaded when None.
         parent: The parent object (the window); defaults to None.
     """
 
@@ -896,6 +904,7 @@ class GradientWorker(QThread):
         model_key: str = DEFAULT_MODEL_KEY,
         network: pt.ReactionNetwork | None = None,
         column_map: dict[str, str | None] | None = None,
+        simulation: SimulationPeriod | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -907,6 +916,7 @@ class GradientWorker(QThread):
         self._model_key: str = model_key
         self._network: pt.ReactionNetwork | None = network
         self._column_map: dict[str, str | None] | None = column_map
+        self._simulation: SimulationPeriod | None = simulation
 
     @staticmethod
     def _key(point: np.ndarray) -> tuple[float, ...]:
@@ -934,6 +944,7 @@ class GradientWorker(QThread):
                 csv_path=None,
                 elapsed_seconds=time.perf_counter() - started,
                 model_key=self._model_key,
+                simulation=self._simulation,
             )
         finally:
             sys.stdout = real_stdout
@@ -1005,6 +1016,7 @@ class GradientWorker(QThread):
             model_key=self._model_key,
             network=self._network,
             column_map=self._column_map,
+            simulation=self._simulation,
         )
         failed_points: int = 0
         results: dict[tuple[float, ...], GuiRunResults | str] = {}
@@ -1022,6 +1034,7 @@ class GradientWorker(QThread):
                         csv_path=None,
                         elapsed_seconds=time.perf_counter() - started,
                         model_key=self._model_key,
+                        simulation=self._simulation,
                     )
                 failed_points += 1
             results[self._key(point)] = payload
@@ -1067,6 +1080,7 @@ class GradientWorker(QThread):
             model_key=self._model_key,
             failed_points=failed_points,
             total_points=step_total,
+            simulation=self._simulation,
         )
 
 
@@ -1122,6 +1136,9 @@ class LineSearchOutcome:
             base point when it ran, the direction points when the
             direction was computed, and the search's points).
             Always zero on a failed job.
+        simulation: The simulation period the job's record was
+            sliced to; the window discards an outcome from another
+            period.
     """
 
     error: str | None
@@ -1135,6 +1152,7 @@ class LineSearchOutcome:
     model_key: str
     failed_points: int = 0
     total_points: int = 0
+    simulation: SimulationPeriod | None = None
 
 
 class LineSearchWorker(QThread):
@@ -1201,6 +1219,8 @@ class LineSearchWorker(QThread):
         model_key: The key of the model spec the job runs.
         column_map: The record's role → column mapping; None for
             an auto-detected record.
+        simulation: The simulation period the job's record is
+            sliced to; the whole record is loaded when None.
         parent: The parent object (the window); defaults to None.
     """
 
@@ -1221,6 +1241,7 @@ class LineSearchWorker(QThread):
         model_key: str = DEFAULT_MODEL_KEY,
         network: pt.ReactionNetwork | None = None,
         column_map: dict[str, str | None] | None = None,
+        simulation: SimulationPeriod | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1235,6 +1256,7 @@ class LineSearchWorker(QThread):
         self._model_key: str = model_key
         self._network: pt.ReactionNetwork | None = network
         self._column_map: dict[str, str | None] | None = column_map
+        self._simulation: SimulationPeriod | None = simulation
 
     def run(self) -> None:
         """Run the job and emit the outcome, capturing stdout lines."""
@@ -1257,6 +1279,7 @@ class LineSearchWorker(QThread):
                 mode=self._mode,
                 elapsed_seconds=time.perf_counter() - started,
                 model_key=self._model_key,
+                simulation=self._simulation,
             )
         finally:
             sys.stdout = real_stdout
@@ -1306,6 +1329,7 @@ class LineSearchWorker(QThread):
             mode=self._mode,
             elapsed_seconds=time.perf_counter() - started,
             model_key=self._model_key,
+            simulation=self._simulation,
         )
 
     def _compute(self, started: float) -> LineSearchOutcome:
@@ -1419,6 +1443,7 @@ class LineSearchWorker(QThread):
             self._model_key,
             self._network,
             self._column_map,
+            self._simulation,
         )
 
         def score_batch(
@@ -1643,6 +1668,7 @@ class LineSearchWorker(QThread):
                 model_key=self._model_key,
                 failed_points=failed_points,
                 total_points=step_total,
+                simulation=self._simulation,
             )
         finally:
             session.close()
@@ -2892,6 +2918,9 @@ class MainWindow(QMainWindow):
         self._param_panel.history_restore_requested.connect(
             self._on_history_restore
         )
+        self._param_panel.simulation_changed.connect(
+            self._on_simulation_changed
+        )
         return self._param_panel
 
     def _build_actions(self) -> None:
@@ -3356,6 +3385,39 @@ class MainWindow(QMainWindow):
             return
         self._start_gradient()
 
+    def _outcome_is_current(
+        self,
+        model_key: str,
+        simulation: SimulationPeriod | None,
+    ) -> bool:
+        """
+        Whether a finished job's outcome belongs to the model and
+        simulation period the window currently shows.
+
+        A job started on one model or period can finish after the
+        window has moved to another; applying such an outcome would
+        mix results computed on different records or models into the
+        window's state, so every job completion handler drops it.  An
+        outcome with no period (a job that ran the whole record, or
+        one constructed before the window tracked periods) matches
+        any period and counts as current.
+
+        Args:
+            model_key: The outcome's model spec key.
+            simulation: The outcome's simulation period; None counts
+                as current.
+
+        Returns:
+            True when the outcome matches the window's current model
+            and period.
+        """
+        if model_key != self._input_data.spec.key:
+            return False
+        return (
+            simulation is None
+            or simulation == self._input_data.simulation
+        )
+
     def _start_gradient(self) -> None:
         """
         Start a finite-difference gradient job around the current
@@ -3404,6 +3466,7 @@ class MainWindow(QMainWindow):
             self._input_data.spec.key,
             self._input_data.network,
             self._column_map,
+            self._input_data.simulation,
             self,
         )
         worker.progress_line.connect(self._on_gradient_progress_line)
@@ -3444,10 +3507,11 @@ class MainWindow(QMainWindow):
         if not isinstance(payload, GradientOutcome):
             return
         outcome: GradientOutcome = payload
-        if outcome.model_key != self._input_data.spec.key:
-            # The model changed mid-job: the outcome belongs to the
-            # model the window no longer shows.  Drop it and restore
-            # the job buttons the switch left disabled.
+        if not self._outcome_is_current(outcome.model_key, outcome.simulation):
+            # The model or period changed mid-job: the outcome
+            # belongs to the model or record the window no longer
+            # shows.  Drop it and restore the job buttons the switch
+            # left disabled.
             self._gradients_action.setEnabled(True)
             self._line_search_action.setEnabled(True)
             self._update_calibrate_action()
@@ -3723,6 +3787,7 @@ class MainWindow(QMainWindow):
             self._input_data.spec.key,
             self._input_data.network,
             self._column_map,
+            self._input_data.simulation,
             self,
         )
         worker: LineSearchWorker = self._worker
@@ -3776,10 +3841,11 @@ class MainWindow(QMainWindow):
         if not isinstance(payload, LineSearchOutcome):
             return
         outcome: LineSearchOutcome = payload
-        if outcome.model_key != self._input_data.spec.key:
-            # The model changed mid-job: the outcome belongs to the
-            # model the window no longer shows.  Drop it (the job
-            # buttons were already restored above).
+        if not self._outcome_is_current(outcome.model_key, outcome.simulation):
+            # The model or period changed mid-job: the outcome
+            # belongs to the model or record the window no longer
+            # shows.  Drop it (the job buttons were already restored
+            # above).
             self._update_calibrate_action()
             self._update_run_action()
             return
@@ -4059,9 +4125,10 @@ class MainWindow(QMainWindow):
         if not isinstance(payload, CalibrationOutcome):
             return
         outcome: CalibrationOutcome = payload
-        if outcome.model_key != self._input_data.spec.key:
-            # The model changed mid-job: the outcome belongs to the
-            # model the window no longer shows.  Drop it.
+        if not self._outcome_is_current(outcome.model_key, outcome.simulation):
+            # The model or period changed mid-job: the outcome
+            # belongs to the model or record the window no longer
+            # shows.  Drop it.
             self._update_calibrate_action()
             self._update_run_action()
             return
@@ -4551,6 +4618,7 @@ class MainWindow(QMainWindow):
             model_key=key,
             network=self._network,
             column_map=self._column_map,
+            simulation=self._input_data.simulation,
         )
         self._param_panel.reload(
             self._input_data, self._switch_selection(spec)
@@ -4726,6 +4794,7 @@ class MainWindow(QMainWindow):
             model_key=spec.key,
             network=network,
             column_map=self._column_map,
+            simulation=self._input_data.simulation,
         )
         new_default: PlotSelection = default_plot_selection(
             spec,
@@ -4822,6 +4891,9 @@ class MainWindow(QMainWindow):
                 window=self._input_data.window,
             ),
         )
+        # A new record cannot carry the old record's period: the
+        # controls are reset to the new record's default period.
+        self._param_panel.set_simulation(self._input_data.simulation)
         self._results = None
         self._last_run_x = None
         self._last_run_mode = None
@@ -4978,6 +5050,52 @@ class MainWindow(QMainWindow):
         A parameter range changed (the value changed with it):
         re-run after the debounce, when auto-run is on.
         """
+        self._update_run_action()
+        if self._auto_run_action.isChecked():
+            self._debounce_timer.start()
+
+    def _on_simulation_changed(self, period: SimulationPeriod) -> None:
+        """
+        The simulation period changed: re-derive the input data
+        through the new period and drop everything the old record
+        produced.
+
+        The record file and the model are untouched: only the run
+        arrays are re-assembled for the new period.  A period the
+        record cannot support is reported in the status line, the
+        panel's controls are restored to the period still in force,
+        and the window's data is left exactly as it was.  A valid
+        period replaces the input data and discards the results,
+        the gradient and line search states, and the figures the
+        old run window produced — they describe a different
+        simulation — and bumps the run generation so a model run
+        still in flight on the old record is discarded on
+        completion.  A new run is started after the debounce when
+        auto-run is on.
+        """
+        try:
+            self._input_data = rederive_input_data(self._input_data, period)
+        except ValueError as error:
+            self._status(f"Invalid simulation period: {error}")
+            self._param_panel.set_simulation(self._input_data.simulation)
+            return
+        self._run_generation += 1
+        self._debounce_timer.stop()
+        self._start_x = None
+        self._start_mode = None
+        self._results = None
+        self._last_run_x = None
+        self._last_run_mode = None
+        self._gradient_state = None
+        self._line_search_state = None
+        self._figure_panel.set_figures([])
+        self._objective_model.set_table(pd.DataFrame())
+        self._fit_objective_panel()
+        self._status(
+            f"Simulation period changed: the scored span now runs "
+            f"{period.start.date()} to {period.end.date()} "
+            f"({period.spinup_days} spin-up days prepended)."
+        )
         self._update_run_action()
         if self._auto_run_action.isChecked():
             self._debounce_timer.start()
