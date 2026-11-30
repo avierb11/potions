@@ -30,6 +30,12 @@ pub struct ReactionNetwork {
     pub exchange_species: Vec<ExchangeReaction>,
     #[pyo3(get)]
     pub species: PyDataFrame,
+    /// Whether the speciation solve imposes electroneutrality. When `true`
+    /// (the default) the H+ conservation row is the charge balance
+    /// `Σ zᵢ cᵢ = 0`; when `false` that row becomes a total-H balance and the
+    /// charge of the solution may drift.
+    #[pyo3(get)]
+    pub charge_balance: bool,
 }
 
 impl ReactionNetwork {
@@ -54,12 +60,21 @@ impl ReactionNetwork {
 #[pymethods]
 impl ReactionNetwork {
     #[new]
+    #[pyo3(signature = (
+        primary_aqueous,
+        mineral,
+        secondary,
+        mineral_kinetics,
+        exchange_species,
+        charge_balance=true
+    ))]
     pub fn new(
         primary_aqueous: Vec<PrimaryAqueousSpecies>,
         mineral: Vec<MineralSpecies>,
         secondary: Vec<SecondarySpecies>,
         mineral_kinetics: MineralKineticData,
         exchange_species: Vec<ExchangeReaction>,
+        charge_balance: bool,
     ) -> PyResult<Self> {
         let mut species_types: Vec<String> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -105,6 +120,7 @@ impl ReactionNetwork {
             mineral_kinetics,
             exchange_species,
             species: py_df,
+            charge_balance,
         })
     }
 
@@ -273,7 +289,7 @@ impl ReactionNetwork {
             total_colnames.push(tot_spec_i.clone().into());
             let tot_id: usize = species_ids[tot_spec_i];
             // Check on each of the equiliubrium reactions or charge balance
-            if tot_spec_i == "H+" {
+            if tot_spec_i == "H+" && self.charge_balance {
                 // Do charge balance on H+
                 let charges = self.charges().0;
                 total_columns.push(charges.into());
@@ -323,6 +339,7 @@ impl ReactionNetwork {
             PyDataFrame(sec_stoich_df),
             PySeries(seq_eq_vec),
             PyDataFrame(total_df),
+            self.charge_balance,
         )
     }
 
@@ -774,6 +791,7 @@ impl ReactionNetwork {
         Vec<SecondarySpecies>,
         MineralKineticData,
         Vec<ExchangeReaction>,
+        bool,
     ) {
         (
             self.primary_aqueous.clone(),
@@ -781,20 +799,34 @@ impl ReactionNetwork {
             self.secondary.clone(),
             self.mineral_kinetics.clone(),
             self.exchange_species.clone(),
+            self.charge_balance,
         )
     }
 
-    pub fn __setstate__(
-        &mut self,
-        state: (
+    pub fn __setstate__(&mut self, state: &Bound<'_, PyAny>) -> PyResult<()> {
+        // Accept the pre-`charge_balance` 5-tuple as well as the current
+        // 6-tuple so pickles written before the option existed still load
+        // (and keep the historical charge-balancing behaviour).
+        let (pa, m, s, mk, exch, charge_balance) = match state.extract::<(
             Vec<PrimaryAqueousSpecies>,
             Vec<MineralSpecies>,
             Vec<SecondarySpecies>,
             MineralKineticData,
             Vec<ExchangeReaction>,
-        ),
-    ) {
-        let (pa, m, s, mk, exch) = state;
+            bool,
+        )>() {
+            Ok(values) => values,
+            Err(_) => {
+                let (pa, m, s, mk, exch) = state.extract::<(
+                    Vec<PrimaryAqueousSpecies>,
+                    Vec<MineralSpecies>,
+                    Vec<SecondarySpecies>,
+                    MineralKineticData,
+                    Vec<ExchangeReaction>,
+                )>()?;
+                (pa, m, s, mk, exch, true)
+            }
+        };
 
         // Regenerate the derived species DataFrame
         let mut species_types = Vec::new();
@@ -836,6 +868,8 @@ impl ReactionNetwork {
         self.mineral_kinetics = mk;
         self.exchange_species = exch;
         self.species = PyDataFrame(species_df);
+        self.charge_balance = charge_balance;
+        Ok(())
     }
 
     pub fn __getnewargs__(
@@ -846,6 +880,7 @@ impl ReactionNetwork {
         Vec<SecondarySpecies>,
         MineralKineticData,
         Vec<ExchangeReaction>,
+        bool,
     ) {
         (
             self.primary_aqueous.clone(),
@@ -853,6 +888,7 @@ impl ReactionNetwork {
             self.secondary.clone(),
             self.mineral_kinetics.clone(),
             self.exchange_species.clone(),
+            self.charge_balance,
         )
     }
 

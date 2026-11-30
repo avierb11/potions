@@ -86,7 +86,7 @@ def river_zone(carbon_network: ReactionNetwork) -> RiverZone:
 def test_database_repr_reports_counts(db: ChemicalDatabase) -> None:
     assert repr(db) == (
         "ChemicalDatabase(primary_species=100,secondary_species=1699,"
-        "mineral_species=1153,exchange_reactions=33,tst_reactions=68,"
+        "mineral_species=1154,exchange_reactions=33,tst_reactions=69,"
         "monod_reactions=9)"
     )
 
@@ -95,7 +95,7 @@ def test_database_summary_sections(db: ChemicalDatabase) -> None:
     lines = db.summary().split("\n")
     assert lines[0] == (
         "ChemicalDatabase summary: 100 primary aqueous, 1699 secondary, "
-        "1153 mineral, 33 exchange, 68 TST minerals, 9 Monod minerals"
+        "1154 mineral, 33 exchange, 69 TST minerals, 9 Monod minerals"
     )
     assert len(lines) == 7
 

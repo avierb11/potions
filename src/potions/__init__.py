@@ -80,6 +80,9 @@ __all__ = [
     "make_objective",
     "arr_to_results",
     "parallel_numerical_gradient",
+    "RtCalibrationSession",
+    "start_rt_calibration_session",
+    "build_calibration_results",
     "DEFAULT_RT_OBJECTIVE_SPEC",
     "evaluate_components",
     "flow_weighted_nse",
@@ -188,6 +191,9 @@ from .calibration import (
     make_objective,
     arr_to_results,
     parallel_numerical_gradient,
+    RtCalibrationSession,
+    start_rt_calibration_session,
+    build_calibration_results,
 )
 from .reactive_transport import (
     # ChemicalDatabase,

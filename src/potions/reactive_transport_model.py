@@ -27,6 +27,7 @@ from .common_types import (
     DerivedSpecies,
     ForcingData,
     HydroModelResults,
+    MEAS_STREAMFLOW_COLUMN,
     RtModelResults,
     RtZoneConfiguration,
 )
@@ -1528,21 +1529,41 @@ class ReactiveTransportModel(HydrologicalModel):
         # Calculate the objective functions. The measured columns were
         # validated against the network (and declared derived measurements)
         # before the simulation started, so every column has a `{spec}_riv`
-        # series to score against.
+        # series to score against. Each measured target contributes a
+        # concentration row, and — when measured streamflow was provided —
+        # a mass-flux ("load") row scored on concentration times streamflow
+        # on both the measured and simulated sides.
         if meas_river_conc is not None:
-            test_species: list[str] = list(meas_river_conc.columns)  # type: ignore
             obj_df_cols: list[str] = [x[0] for x in objective_functions]
-            obj_df_index: list[str] = test_species
-            data = np.full((len(obj_df_index), len(obj_df_cols)), fill_value=np.nan)
+
+            meas_q: Series | None = (
+                hydro_sim_df[MEAS_STREAMFLOW_COLUMN]
+                if MEAS_STREAMFLOW_COLUMN in hydro_sim_df.columns
+                else None
+            )
+            scored_targets: list[tuple[str, Series, Series]] = []
+            for spec in list(meas_river_conc.columns):
+                scored_targets.append((spec, meas_river_conc[spec], res_df[f"{spec}_riv"]))
+                if meas_q is not None:
+                    scored_targets.append(
+                        (
+                            f"{spec} load",
+                            meas_river_conc[spec] * meas_q,
+                            res_df[f"{spec}_riv"] * q_sim,
+                        )
+                    )
+
+            data = np.full((len(scored_targets), len(obj_df_cols)), fill_value=np.nan)
 
             for j, (_obj_name, obj_func) in enumerate(objective_functions):
-                for i, spec in enumerate(test_species):
-                    sim_col_name: str = f"{spec}_riv"
-                    c_meas: Series = meas_river_conc[spec]
-                    c_sim: Series = res_df[sim_col_name]
+                for i, (_label, c_meas, c_sim) in enumerate(scored_targets):
                     data[i, j] = obj_func(c_meas, c_sim)
 
-            obj_df = DataFrame(columns=obj_df_cols, index=obj_df_index, data=data)
+            obj_df = DataFrame(
+                columns=obj_df_cols,
+                index=[label for label, _, _ in scored_targets],
+                data=data,
+            )
         else:
             obj_df = None
 

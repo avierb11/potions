@@ -3,7 +3,7 @@ use numpy::{
     ndarray::{s, Array1, Array2},
     PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, ToPyArray,
 };
-use polars::{frame::DataFrame, prelude::Float64Type};
+use polars::prelude::Float64Type;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use pyo3_polars::{PyDataFrame, PySeries};
 
@@ -389,6 +389,9 @@ pub struct EquilibriumParameters {
     stoich_null_space: Array2<f64>,
     log10_k_w: Array1<f64>,
     x_particular: Array1<f64>,
+    /// Row of `total_mat` that holds the charge balance, or `None` when
+    /// charge balance is disabled (the H+ row is then a total-H balance).
+    charge_row: Option<usize>,
 }
 
 impl EquilibriumParameters {
@@ -448,30 +451,22 @@ impl EquilibriumParameters {
     }
 
     /// Total (conserved) concentrations `c_tot = total_mat . chms` for the
-    /// speciation residual, with the charge-balance row zeroed.
+    /// speciation residual.
     ///
     /// `total_mat` has one row per independent conserved quantity (mass
-    /// balances plus charge balance) and one column per species. The
-    /// row matching the hydrogen-ion species ("H+") is the charge-balance
-    /// row; it is zeroed because charge balance is already imposed by the
-    /// free-variable null-space structure, not as an additional constraint
-    /// on the conserved totals. This is the same computation the internal
-    /// solve performs before driving Newton / LM; it is factored out so the
-    /// Python-side fsolve backup can expose the *same* residual without
-    /// reconstructing `c_tot` on the Python side.
+    /// balances plus, when enabled, charge balance) and one column per
+    /// species. When charge balance is enabled the charge row's total is
+    /// forced to zero: that constraint is `Σ zᵢ cᵢ = 0`, not a conserved
+    /// quantity carried by the kinetic state. When charge balance is
+    /// disabled the H+ row is an ordinary total-H balance and is left as
+    /// computed.
     pub fn totals_rust(&self, chms: &Array1<f64>) -> Array1<f64> {
-        let s: &DataFrame = &self.total.0;
         let mut c_tot: Array1<f64> = self.total_mat.dot(chms);
 
-        // Get the charge balance location
-        let charge_ind = s
-            .get_column_names()
-            .into_iter()
-            .position(|x| x.as_str() == "H+");
-
-        if let Some(i) = charge_ind {
+        if let Some(i) = self.charge_row {
             c_tot[i] = 0.0;
         }
+
         c_tot
     }
 
@@ -486,11 +481,18 @@ impl EquilibriumParameters {
     // A solved `x_free` whose concentrations `10^(N x_free + b)` under/overflow
     // to 0.0/inf (an ill-conditioned plateau the residual bar cannot see) is
     // rejected with a typed `OptimizationError` instead of returned.
+    //
+    // `backup_tol` is threaded to the Newton / LM chain and relaxes only the
+    // stall / budget-exhaustion acceptance of its best iterate (see
+    // `MULTI_TOL_BACKUP`): supply it when re-equilibrating a state that the
+    // normal kinetic solve already stalled (the fsolve-backup completion in
+    // `RtZone::step_with_solution`), `None` for a normal step.
     pub fn x_free_solve_rust(
         &self,
         chms: &Array1<f64>,
         initial_x: &Array1<f64>,
         verbose: bool,
+        backup_tol: Option<f64>,
     ) -> PyResult<Array1<f64>> {
         let num_species = chms.len();
         let spec_free = self.num_free(); // columns of the null space (free variables)
@@ -554,6 +556,7 @@ impl EquilibriumParameters {
             &j_to_solve,
             initial_x.clone(),
             &box_,
+            backup_tol,
             verbose,
         ) {
             Ok(x) => x,
@@ -617,15 +620,32 @@ impl EquilibriumParameters {
             return Ok(chms.clone());
         }
         let cold: Array1<f64> = Array1::zeros(self.num_free());
-        let v = self.x_free_solve_rust(chms, &cold, verbose)?;
+        let v = self.x_free_solve_rust(chms, &cold, verbose, None)?;
         Ok(self.conc_func_rust(&v))
     }
 }
 
 #[pymethods]
 impl EquilibriumParameters {
+    /// Build the speciation parameters.
+    ///
+    /// Args:
+    ///     stoich: The secondary/exchange reaction stoichiometry matrix.
+    ///     log_eq_consts: The log10 equilibrium constants of those reactions.
+    ///     total: The conservation matrix: one row per conserved quantity and
+    ///         one column per species.
+    ///     charge_balance: Whether the H+ row of `total` is the charge
+    ///         balance `Σ zᵢ cᵢ = 0` (the default) or an ordinary total-H
+    ///         mass balance. When enabled, the H+ row's total is forced to
+    ///         zero before the speciation solve.
     #[new]
-    pub fn new(stoich: PyDataFrame, log_eq_consts: PySeries, total: PyDataFrame) -> PyResult<Self> {
+    #[pyo3(signature = (stoich, log_eq_consts, total, charge_balance=true))]
+    pub fn new(
+        stoich: PyDataFrame,
+        log_eq_consts: PySeries,
+        total: PyDataFrame,
+        charge_balance: bool,
+    ) -> PyResult<Self> {
         let stoich_mat: Array2<f64> = stoich
             .0
             .to_ndarray::<Float64Type>(polars::prelude::IndexOrder::C)
@@ -635,6 +655,18 @@ impl EquilibriumParameters {
             .0
             .to_ndarray::<Float64Type>(polars::prelude::IndexOrder::C)
             .expect("Failed to get stoichiometry matrix from dataframe");
+
+        // The H+ column index equals the H+ row index by construction: both
+        // `total_species()` (the row order) and `species_names()` (the column
+        // order) start with the primary species in the same order.
+        let charge_row: Option<usize> = match charge_balance {
+            true => total
+                .0
+                .get_column_names()
+                .into_iter()
+                .position(|name| name.as_str() == "H+"),
+            false => None,
+        };
 
         let eq_const_arr: Array1<f64> = match log_eq_consts.0.f64() {
             Ok(v) => v.to_ndarray().unwrap().iter().cloned().collect(),
@@ -666,7 +698,15 @@ impl EquilibriumParameters {
             total: total,
             total_mat: total_mat,
             x_particular: x_particular,
+            charge_row: charge_row,
         })
+    }
+
+    /// Whether the H+ conservation row is the charge balance (`true`, the
+    /// default) or a total-H mass balance (`false`).
+    #[getter]
+    pub fn charge_balance(&self) -> bool {
+        self.charge_row.is_some()
     }
 
     /// Compact summary reporting the speciation system dimensions: the number
@@ -705,7 +745,7 @@ impl EquilibriumParameters {
             None => Array1::zeros(self.num_free()),
         };
 
-        let v = self.x_free_solve_rust(&chms_arr, &initial_x, verbose)?;
+        let v = self.x_free_solve_rust(&chms_arr, &initial_x, verbose, None)?;
         let concs = self.conc_func_rust(&v);
         Ok(concs.to_pyarray(py))
     }
@@ -800,8 +840,12 @@ impl EquilibriumParameters {
         initial_x: PyReadonlyArray1<f64>,
         verbose: bool,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let x: Array1<f64> =
-            self.x_free_solve_rust(&chms.to_owned_array(), &initial_x.to_owned_array(), verbose)?;
+        let x: Array1<f64> = self.x_free_solve_rust(
+            &chms.to_owned_array(),
+            &initial_x.to_owned_array(),
+            verbose,
+            None,
+        )?;
         Ok(x.to_pyarray(py))
     }
 

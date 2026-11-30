@@ -371,6 +371,8 @@ class EquilibriumParameters:
     stoich: DataFrame  # Matrix describing the stoichiometry of the secondary species
     log_eq_consts: Series  # Vector of the equilibrium constants for the secondary species in log10 scale
     total: DataFrame  # Matrix describing the mass and charge balance of the species
+    charge_balance: bool  # Whether the H+ row is the charge balance or total H
+    charge_row: int | None  # Row index of the charge balance, or None when disabled
     stoich_null_space: NDArray
     log10_k_w: NDArray
     x_particular: NDArray
@@ -383,11 +385,28 @@ class EquilibriumParameters:
     log10_k_w_np: np.ndarray
     x_particular_np: np.ndarray
 
-    def __init__(self, stoich: DataFrame, log_eq_consts: Series, total: DataFrame):
+    def __init__(
+        self,
+        stoich: DataFrame,
+        log_eq_consts: Series,
+        total: DataFrame,
+        charge_balance: bool = True,
+    ) -> None:
         # Solve the python versions
         self.stoich = stoich
         self.log_eq_consts = log_eq_consts
         self.total = total
+        # Whether the H+ row of `total` is the charge balance (the default)
+        # or an ordinary total-H mass balance. When charge balance is on,
+        # the row's total is forced to zero before solving (`Σ zᵢ cᵢ = 0`);
+        # when off, the row is a conserved quantity like every other mass
+        # balance and nothing is zeroed.
+        self.charge_balance = charge_balance
+        self.charge_row = (
+            self.total.index.tolist().index("Charge")
+            if charge_balance and "Charge" in self.total.index
+            else None
+        )
         self.stoich_null_space = la.null_space(self.stoich.values)
         self.log10_k_w = self.log_eq_consts.to_numpy()
         self.x_particular = la.pinv(self.stoich) @ self.log10_k_w
@@ -448,10 +467,11 @@ class EquilibriumParameters:
         """
         c_tot: np.ndarray = self.total_np @ chms
 
-        # Set the charge balance value to zero (in case there is an error)
-        if "Charge" in self.total.index:
-            charge_ind: int = self.total.index.tolist().index("Charge")  # type: ignore
-            c_tot[charge_ind] = 0.0
+        # The charge row is `Σ zᵢ cᵢ = 0`, not a conserved total, so its
+        # right-hand side is forced to zero. With charge balance disabled
+        # the H+ row is an ordinary total and is left as computed.
+        if self.charge_row is not None:
+            c_tot[self.charge_row] = 0.0
 
         if verbose:
             print(f"{c_tot=}")
@@ -482,10 +502,11 @@ class EquilibriumParameters:
             self.total.values @ chms
         )  # Total concentrations in the system
 
-        # Set the charge balance value to zero (in case there is an error)
-        if "Charge" in self.total.index:
-            charge_ind: int = self.total.index.tolist().index("Charge")  # type: ignore
-            c_tot[charge_ind] = 0.0
+        # The charge row is `Σ zᵢ cᵢ = 0`, not a conserved total, so its
+        # right-hand side is forced to zero. With charge balance disabled
+        # the H+ row is an ordinary total and is left as computed.
+        if self.charge_row is not None:
+            c_tot[self.charge_row] = 0.0
 
         def conc(tot_conc: NDArray) -> NDArray:
             """

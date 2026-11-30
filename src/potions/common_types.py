@@ -749,28 +749,47 @@ class ObjectiveComponent:
     Attributes:
         metric: The metric name (e.g., ``"nse"``, ``"log_nse"``, ``"kge"``).
             The name is looked up in :mod:`potions.objective_functions`.
-        target: The series the metric is evaluated on. One of
-            ``"q"`` (streamflow), ``"doc"`` (target solute concentration),
-            or ``"doc_load"`` (target solute load, conc * q).
+        target: The series the metric is evaluated on. ``"q"`` is the
+            streamflow, ``"<name>"`` is the named solute's concentration,
+            and ``"<name>_load"`` is that solute's mass flux (concentration
+            times streamflow). ``"doc"`` and ``"doc_load"`` are aliases of
+            the ``target_species`` solute and its load.
         use_flow_weight: If True, apply a flow-weighted variant of the
             metric, weighting each time step by the measured
             streamflow.
         power: The exponent applied to ``1 - metric_value`` when
             computing the composite objective.
+        weight: The coefficient multiplying ``(1 - metric_value) **
+            power`` in the composite sum, letting one term count more
+            or less than another (for example five NSE(Q) terms worth
+            of emphasis is ``weight=5.0``).
     """
 
     metric: str
     target: str
     use_flow_weight: bool = False
     power: float = 1.0
+    weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        """Reject a negative term weight.
+
+        Raises:
+            ValueError:
+                Raised when :attr:`weight` is negative.
+        """
+        if self.weight < 0.0:
+            raise ValueError(
+                f"Objective term weight must be non-negative, got {self.weight}."
+            )
 
 
 @dataclass(frozen=True)
 class ObjectiveSpec:
     """Composable specification of the composite calibration objective.
 
-    The composite objective is the sum of ``(1 - value) ** power`` over
-    every :class:`ObjectiveComponent`, so a perfect fit yields zero.
+    The composite objective is the weighted sum of ``(1 - value) ** power``
+    over every :class:`ObjectiveComponent`, so a perfect fit yields zero.
     """
 
     components: tuple[ObjectiveComponent, ...]
@@ -806,6 +825,10 @@ class RtCalibrationData:
             in every reactive zone. The mineral state is frozen over the
             simulation, so this value only has to be a positive, physically
             sensible constant.
+        derived_species: The declared derived measurements (for example
+            DIC, the sum of the aqueous carbonate species) passed through
+            to the model run, so measured columns named after them are
+            simulated and scored like network species.
     """
 
     model_type: type["Model"]
@@ -819,6 +842,7 @@ class RtCalibrationData:
     mean_target_conc: Optional[float] = None
     init_aq_conc: float = 1e-3
     mineral_conc: float = 1.0
+    derived_species: tuple["DerivedSpecies", ...] = ()
 
 
 @dataclass
@@ -827,7 +851,10 @@ class CalibrationOptions:
     :func:`~potions.calibration.calibrate`.
 
     Attribute names map 1-to-1 to :func:`scipy.optimize.differential_evolution`
-    arguments.
+    arguments, except that calibration runs through
+    :class:`~potions.calibration.RtCalibrationSession`, which always defers
+    population updates and never applies SciPy's own polish: `updating` and
+    `polish` are accepted and ignored.
     """
 
     maxiter: int = 10

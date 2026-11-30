@@ -131,7 +131,9 @@ def objective_vector(
     The vector is `objectives_from_results` flattened: the
     streamflow block first (when the run was scored against the
     measured streamflow), then one block per measured river species
-    in the reported order, each block in the metric order of
+    in the reported order, then one block per mass-flux target
+    (``"DOC load"`` and the other species' loads, reported after
+    the concentration species), each block in the metric order of
     `METRIC_NAMES`.  A metric the run did not report for a target
     becomes NaN, so the difference of a missing value is NaN.
 

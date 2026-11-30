@@ -322,6 +322,31 @@ class FigurePanel:
         """
         return list(self._docks)
 
+    def sync_dock_visibility(self) -> None:
+        """
+        Make every dock's open state match its *View* menu toggle.
+
+        A window that restores a saved run applies the run's dock
+        layout blob with `restoreState`, and Qt replays the *saved
+        session's* per-dock hidden flags onto the freshly built
+        docks: docks the blob parked as closed come back hidden even
+        though the panel just built them open with checked toggles
+        (a blob can also carry stale entries for docks this session
+        never built, which Qt's name matching folds into the same
+        scramble).  The toggles are the state that actually survives
+        the round trip — the figure set is rebuilt from the saved
+        results, so a page the user closed is rebuilt open — so the
+        docks follow the toggles, not the blob's hidden flags; the
+        blob's sizes and tab order are kept.  A dock whose toggle is
+        unchecked stays closed.
+
+        Raising the current page is left to the rebuild's own page
+        re-assertion (see `_reassert_page`), which the event loop
+        runs after this on the same pass.
+        """
+        for dock, action in zip(self._docks, self._view_actions, strict=True):
+            dock.setVisible(action.isChecked())
+
     def save_pages(self, directory: Path) -> list[Path]:
         """
         Save every page's figure as a PNG into the given directory.

@@ -19,6 +19,7 @@ import potions as pt
 from potions.reactive_transport.common_networks import (
     get_carbon_network,
     get_chloride_network,
+    get_east_river_carbon_network,
     get_simple_carbon_adsorption_network,
     get_simple_carbon_network,
     get_soc_calcite_network,
@@ -41,6 +42,12 @@ class NetworkSpec:
     display_name: str
     builder: Callable[[], pt.ReactionNetwork]
 
+
+EAST_RIVER_CARBON: Final[NetworkSpec] = NetworkSpec(
+    key="east_river_carbon",
+    display_name="East River Carbon Network",
+    builder=get_east_river_carbon_network,
+)
 
 SOC_CALCITE: Final[NetworkSpec] = NetworkSpec(
     key="soc_calcite",
@@ -76,6 +83,7 @@ CHLORIDE: Final[NetworkSpec] = NetworkSpec(
 NETWORK_SPECS: Final[dict[str, NetworkSpec]] = {
     spec.key: spec
     for spec in (
+        EAST_RIVER_CARBON,
         SOC_CALCITE,
         CARBON,
         SIMPLE_CARBON,

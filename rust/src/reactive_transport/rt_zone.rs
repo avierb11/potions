@@ -12,7 +12,7 @@ use crate::{
     common_types::{MiscData, RtForcing, RtStep, ZERO_CONC},
     math::{
         find_root_multi_analytic_fused_then_lm, invalid_state_error, max_abs, tag_subsystem,
-        OptimizerState,
+        OptimizerState, MULTI_TOL_BACKUP,
     },
     molar, molar_per_time, moles, moles_per_time,
     reactive_transport::{
@@ -35,9 +35,19 @@ use crate::{
 /// speciation re-solve repairs the excursion. Across the East River corpora
 /// the observed excursions reach at most ~2e-7 mol/m^3 (against a CO3--
 /// equilibrium of ~2.5e-11), while genuinely non-physical "monster" states
-/// (e.g. DOC = -1.198) exceed this tolerance by more than five orders of
-/// magnitude and remain fatal.
-const KINETIC_AQ_TOLERANCE: f64 = 2.0e-6;
+/// (e.g. DOC = -1.198) exceed this tolerance by many orders of magnitude and
+/// remain fatal.
+///
+/// The bar sits at 1e-4 rather than the ~2e-6 the internal-solve excursions
+/// alone require so that a *fsolve-backup candidate* — vetted by the Python
+/// machinery at its own 1e-3 residual tier — is not rejected here before the
+/// rescue completion can even run: at the East River near-dry knife-edge the
+/// converged backup candidates leave excursions of ~1e-5 (e.g. Ca++ = -6e-6),
+/// several times the 2e-6 bar. Monster states still exceed 1e-4 by orders of
+/// magnitude, and the speciation re-solve that follows still repairs small
+/// excursions, so widening this gate does not admit invalid physics.
+///
+const KINETIC_AQ_TOLERANCE: f64 = 1.0e-4;
 
 /// Warm-start cache for the speciation solve. Stores the `x_free` solution from
 /// the previous time step, which is usually an excellent initial guess for the
@@ -447,7 +457,15 @@ impl RtZone {
         //     c_after_rt[i] = *c_i;
         // }
 
-        self.finish_step_internal(&c_0_arr, &c_after_rt, d, dt_days, verbose, x_free_override)
+        self.finish_step_internal(
+            &c_0_arr,
+            &c_after_rt,
+            d,
+            dt_days,
+            verbose,
+            None,
+            x_free_override,
+        )
     }
 
     /// Finalize a zone step from an already-solved post-reaction state.
@@ -471,6 +489,14 @@ impl RtZone {
     /// free-variable vector, `step` passes it here: the speciation branch
     /// then adopts the vector directly (gated on the same physical-validity
     /// check as the internal solve) instead of re-solving.
+    ///
+    /// `backup_tol` is `Some(MULTI_TOL_BACKUP)` only on the `step_with_solution`
+    /// rescue-completion path: the fsolve backup reached a kinetic candidate
+    /// Python vetted at its own 1e-3 tier, and the speciation re-solve that
+    /// finalizes such a state starts from a stalled basin where the normal
+    /// 1e-6 bar is not reachable — the completion solve may then accept its
+    /// best iterate up to the backup tier (see `MULTI_TOL_BACKUP`). Normal
+    /// steps pass `None` and solve under the full bar.
     fn finish_step_internal(
         &self,
         c_0: &Array1<molar>,
@@ -478,6 +504,7 @@ impl RtZone {
         d: &RtForcing,
         dt_days: f64,
         verbose: bool,
+        backup_tol: Option<f64>,
         x_free_override: Option<&Array1<f64>>,
     ) -> PyResult<StepResultAll> {
         // Physical-validity gate on the accepted post-reaction state: every
@@ -595,7 +622,9 @@ impl RtZone {
                     // solution from the previous time step (concentrations move
                     // slowly, so it is an excellent initial guess).
                     let initial_x = self.last_x_free.get(self.num_free());
-                    let x_free = self.eq.x_free_solve_rust(c_after_rt, &initial_x, verbose)?;
+                    let x_free = self
+                        .eq
+                        .x_free_solve_rust(c_after_rt, &initial_x, verbose, backup_tol)?;
                     let c_after_eq = self.eq.conc_func_rust(&x_free);
                     // Cache the warm start only for a physically valid state
                     // (all concentrations finite and positive): `last_x_free`
@@ -922,6 +951,13 @@ impl RtZone {
     /// `c_0` must be the initial state the failed solve started from, and
     /// `d` the same forcing (in particular the incoming concentration the
     /// driver computed), so the bookkeeping is identical to a normal step.
+    ///
+    /// The speciation re-equilibration that finalizes the supplied state runs
+    /// with the backup-tier acceptance bar (`MULTI_TOL_BACKUP`): it starts
+    /// from a state the normal solve already stalled on, where the full 1e-6
+    /// bar is not reachable in the iteration budget, and the candidate passed
+    /// the Python backup machinery's own 1e-3 vetting. See
+    /// [`Self::finish_step_internal`].
     #[pyo3(signature = (c_0, c_after_rt, d, dt_days, verbose=false))]
     pub fn step_with_solution<'py>(
         &self,
@@ -934,7 +970,15 @@ impl RtZone {
     ) -> PyResult<RtStep> {
         let c_0_arr: Array1<f64> = c_0.to_owned_array();
         let c_after_rt_arr: Array1<f64> = c_after_rt.to_owned_array();
-        let r = self.finish_step_internal(&c_0_arr, &c_after_rt_arr, d, dt_days, verbose, None)?;
+        let r = self.finish_step_internal(
+            &c_0_arr,
+            &c_after_rt_arr,
+            d,
+            dt_days,
+            verbose,
+            Some(MULTI_TOL_BACKUP),
+            None,
+        )?;
         Ok(make_rt_step(py, &r))
     }
 

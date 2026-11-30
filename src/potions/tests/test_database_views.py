@@ -70,7 +70,7 @@ def test_secondary_species_df(db: ChemicalDatabase) -> None:
 
 def test_mineral_species_df(db: ChemicalDatabase) -> None:
     frame = mineral_species_df(db)
-    assert frame.shape == (1153, 4)
+    assert frame.shape == (1154, 4)
     assert list(frame.columns) == [
         "molar_mass",
         "molar_volume",
@@ -121,7 +121,7 @@ def test_secondary_stoich_df(db: ChemicalDatabase) -> None:
 
 def test_mineral_stoich_df(db: ChemicalDatabase) -> None:
     frame = mineral_stoich_df(db)
-    assert frame.shape == (5228, 3)
+    assert frame.shape == (5230, 3)
     assert list(frame.columns) == ["mineral", "component", "stoich"]
 
     soc = frame[frame["mineral"] == "SOC(s)"]
@@ -150,7 +150,7 @@ def test_exchange_stoich_df(db: ChemicalDatabase) -> None:
 # ===================== Kinetic reaction frames ===================== #
 def test_tst_reactions_df(db: ChemicalDatabase) -> None:
     frame = tst_reactions_df(db)
-    assert frame.shape == (86, 6)
+    assert frame.shape == (87, 6)
     assert frame.index.names == ["mineral_name", "label"]
     assert frame.index.is_unique
     assert frame.index.is_monotonic_increasing
@@ -204,7 +204,7 @@ def test_monod_reactions_df(db: ChemicalDatabase) -> None:
 # ===================== Combined view ===================== #
 def test_all_species_df(db: ChemicalDatabase) -> None:
     frame = all_species_df(db)
-    assert frame.shape == (2985, 7)
+    assert frame.shape == (2986, 7)
     assert list(frame.columns) == [
         "kind",
         "name",
@@ -219,7 +219,7 @@ def test_all_species_df(db: ChemicalDatabase) -> None:
     kind_counts = frame["kind"].value_counts()
     assert kind_counts["primary"] == 100
     assert kind_counts["secondary"] == 1699
-    assert kind_counts["mineral"] == 1153
+    assert kind_counts["mineral"] == 1154
     assert kind_counts["exchange"] == 33
 
     # Inapplicable attributes are NaN: minerals carry no charge, exchange

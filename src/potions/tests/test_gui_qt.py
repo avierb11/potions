@@ -5,10 +5,11 @@ These are the interactive-layer counterparts to `test_gui`, which
 covers the data layer and the pure functions.  Here the actual
 widgets are driven offscreen: the main window (startup, restoring a
 saved run, background runs, saving, the gradients and line search
-jobs, the history dropdown's restore and overlay, and closing with
-a run in flight), the figure panel, the objective table model, and
-the parameter panel (spin-box cells, pinned cells, their dialogs,
-and the plot selection).
+jobs, the hydrology and full-mode differential-evolution calibration
+jobs with their pause and finish controls, the history dropdown's
+restore and overlay, and closing with a run in flight), the figure
+panel, the objective table model, and the parameter panel (spin-box
+cells, pinned cells, their dialogs, and the plot selection).
 
 The offscreen Qt platform is requested before the first PySide6
 import, and the model itself is never run: `arr_to_results` and
@@ -20,7 +21,10 @@ module; the gradient and line-search jobs resolve theirs from
 the `data` module, because their points run in forked pool
 workers that inherit the patched module attributes (the pool
 initializers still load the small packaged input CSV; the
-fakes ignore its contents).
+fakes ignore its contents).  A calibration job's points go through
+the `FakeRunSession` stand-in for the run pool instead, so even a
+whole differential-evolution job costs nothing but the synthetic
+frames that fake builds.
 """
 
 import os
@@ -45,7 +49,7 @@ from matplotlib import rcParams
 from matplotlib.figure import Figure
 from matplotlib.legend import Legend
 from matplotlib.text import Text
-from PySide6.QtCore import QDate, QEvent, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QDate, QEvent, QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -73,8 +77,10 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollBar,
     QSizePolicy,
+    QSpinBox,
     QStatusBar,
     QTabBar,
+    QTableView,
     QToolBar,
     QToolButton,
     QStyleOptionViewItem,
@@ -100,6 +106,7 @@ from ..gui import model_specs
 from ..gui import network_editor as gui_network_editor
 from ..gui import network_specs
 from ..gui import param_panel as gui_param_panel
+from ..gui import rt_calibration as gui_rt_calibration
 from ..gui import window as gui_window
 from ..gui.common import (
     HYDRO_THEME,
@@ -209,6 +216,7 @@ def fake_results_factory(
     calls: list[np.ndarray] | None,
     input_data: gui_data.GuiInputData,
     hydro_only: bool = False,
+    load_rows: bool = False,
 ) -> Callable[
     [np.ndarray, gui_data.GuiInputData], gui_data.GuiRunResults
 ]:
@@ -217,9 +225,11 @@ def fake_results_factory(
     that records each parameter vector it is called with and
     returns the synthetic results wrapped in a `GuiRunResults`.
     With `hydro_only` the reactive-transport result is None, as in
-    a hydrology-only run.  With `calls=None` nothing is recorded,
-    as when a fake session scores its batches in-process and the
-    test only watches the startup run's calls.
+    a hydrology-only run.  With `load_rows` the reactive objectives
+    carry the per-species mass-flux rows, as in a run with measured
+    streamflow.  With `calls=None` nothing is recorded, as when a
+    fake session scores its batches in-process and the test only
+    watches the startup run's calls.
     """
 
     def fake(
@@ -227,7 +237,7 @@ def fake_results_factory(
     ) -> gui_data.GuiRunResults:
         if calls is not None:
             calls.append(np.array(x))
-        hydro, rt = synthetic_results(input_data)
+        hydro, rt = synthetic_results(input_data, load_rows=load_rows)
         if hydro_only:
             return gui_data.GuiRunResults(hydro, None)
         return gui_data.GuiRunResults(hydro, rt)
@@ -366,6 +376,180 @@ def objective_test_table() -> pd.DataFrame:
         "Ca++": [1.23e5, 2.34e5, 3.45e5, 4.56e5, 5.67e5, 6.78e5, 7.89e5],
     }
     return pd.DataFrame(values, index=list(METRIC_LABELS.values()))
+
+
+def table_headers(model: gui_window.ObjectiveTableModel) -> list[str]:
+    """
+    One objective table model's column (target) labels, in the
+    order the view renders them.
+    """
+    return [
+        str(model.headerData(column, Qt.Orientation.Horizontal))
+        for column in range(model.columnCount())
+    ]
+
+
+def weights_pairs(
+    grid: QGridLayout,
+) -> list[tuple[str, QDoubleSpinBox]]:
+    """
+    One objective weights grid's (term, spin box) pairs.
+
+    Each pair is read from the position the user reads it at: the spin
+    box at the crossing of its row and its column, named by that row's
+    metric label and that column's target label.  Reading positions
+    rather than the layout's item order reports the pairing as laid
+    out, and empty cells are skipped: a grid's row and column counts
+    never shrink when its items are taken, so a grid that was rebuilt
+    smaller keeps positions with no item in them.
+
+    Args:
+        grid: The objective weights grid to read.
+
+    Returns:
+        The grid's terms (``"target: metric"``) with their spin boxes,
+        in grid order (row by row).
+    """
+    pairs: list[tuple[str, QDoubleSpinBox]] = []
+    for row in range(grid.rowCount()):
+        metric_item: QLayoutItem | None = grid.itemAtPosition(row, 0)
+        if metric_item is None:
+            continue
+        metric_label: QWidget | None = metric_item.widget()
+        if not isinstance(metric_label, QLabel):
+            continue
+        for column in range(1, grid.columnCount()):
+            target_item: QLayoutItem | None = grid.itemAtPosition(0, column)
+            if target_item is None:
+                continue
+            target_label: QWidget | None = target_item.widget()
+            if not isinstance(target_label, QLabel):
+                continue
+            spin_item: QLayoutItem | None = grid.itemAtPosition(row, column)
+            if spin_item is None:
+                continue
+            spin_widget: QWidget | None = spin_item.widget()
+            if not isinstance(spin_widget, QDoubleSpinBox):
+                continue
+            pairs.append((f"{target_label.text()}: {metric_label.text()}", spin_widget))
+    return pairs
+
+
+def grid_headings(grid: QGridLayout) -> tuple[list[str], list[str]]:
+    """
+    One objective weights grid's own labels.
+
+    Args:
+        grid: The objective weights grid to read.
+
+    Returns:
+        The target labels of the grid's label row and the metric
+        labels of its label column, each in the order laid out.
+    """
+    targets: list[str] = []
+    for column in range(1, grid.columnCount()):
+        item: QLayoutItem | None = grid.itemAtPosition(0, column)
+        widget: QWidget | None = item.widget() if item is not None else None
+        if isinstance(widget, QLabel):
+            targets.append(widget.text())
+    metrics: list[str] = []
+    for row in range(1, grid.rowCount()):
+        item = grid.itemAtPosition(row, 0)
+        widget = item.widget() if item is not None else None
+        if isinstance(widget, QLabel):
+            metrics.append(widget.text())
+    return (targets, metrics)
+
+
+def selectable_columns(
+    win: gui_window.MainWindow,
+    model: gui_window.ObjectiveTableModel,
+) -> list[str]:
+    """
+    One objective table model's target labels that hold a selectable
+    term now, in the order the view renders them.
+
+    Args:
+        win: The main window whose selectable terms to match.
+        model: The objective table model to read.
+
+    Returns:
+        The columns' target labels.
+    """
+    selectable: frozenset[str] = win._selectable_objective_terms()
+    return [
+        str(model.headerData(column, Qt.Orientation.Horizontal))
+        for column in range(model.columnCount())
+        if any(
+            model.term_at(model.index(row, column)) in selectable
+            for row in range(model.rowCount())
+        )
+    ]
+
+
+def selectable_rows(
+    win: gui_window.MainWindow,
+    model: gui_window.ObjectiveTableModel,
+) -> list[str]:
+    """
+    One objective table model's metric labels that hold a selectable
+    term now, in the order the view renders them.
+
+    Args:
+        win: The main window whose selectable terms to match.
+        model: The objective table model to read.
+
+    Returns:
+        The rows' metric labels.
+    """
+    selectable: frozenset[str] = win._selectable_objective_terms()
+    return [
+        str(model.headerData(row, Qt.Orientation.Vertical))
+        for row in range(model.rowCount())
+        if any(
+            model.term_at(model.index(row, column)) in selectable
+            for column in range(model.columnCount())
+        )
+    ]
+
+
+def objective_weights_pairs(
+    win: gui_window.MainWindow,
+) -> list[tuple[str, QDoubleSpinBox]]:
+    """
+    The (term, spin box) pairs of both objective weights grids.
+
+    Args:
+        win: The main window whose grids to read.
+
+    Returns:
+        Every grid's terms with their spin boxes, sorted by term.
+    """
+    return sorted(
+        weights_pairs(win._objective_weights_grid)
+        + weights_pairs(win._load_objective_weights_grid),
+        key=lambda pair: pair[0],
+    )
+
+
+def weights_spin_for_term(win: gui_window.MainWindow, term: str) -> QDoubleSpinBox:
+    """
+    The objective weights grid's spin box holding one term's
+    coefficient.
+
+    Args:
+        win: The main window whose grids to search.
+        term: The objective term, ``"target: metric"``.
+
+    Returns:
+        The spin box the term's own grid position holds.
+
+    Raises:
+        AssertionError: When no grid position labels `term`.
+    """
+    weights: dict[str, QDoubleSpinBox] = dict(objective_weights_pairs(win))
+    assert term in weights, f"no weight spin box for {term!r}"
+    return weights[term]
 
 
 class FakeMessageBox:
@@ -615,19 +799,22 @@ class TestMainWindowStartup:
             table = win._objective_table
             table.horizontalHeader().resizeSections()
             table.verticalHeader().resizeSections()
+            # The expected blocks mirror the panel's visible blocks:
+            # the heading and the objective section (the table with
+            # its weights grid beside it); the fake run's objectives
+            # carry no load rows, so the load section stays hidden.
+            blocks: list[tuple[int, int]] = [
+                (
+                    win._objective_heading.sizeHint().width(),
+                    win._objective_heading.sizeHint().height(),
+                ),
+                win._objective_section_block(
+                    table,
+                    win._objective_weights_panel,
+                ),
+            ]
             width, height = gui_window.objective_panel_size(
-                win._objective_heading.sizeHint(),
-                [
-                    table.horizontalHeader().sectionSize(c)
-                    for c in range(win._objective_model.columnCount())
-                ],
-                [
-                    table.verticalHeader().sectionSize(r)
-                    for r in range(win._objective_model.rowCount())
-                ],
-                table.verticalHeader().sizeHint().width(),
-                table.horizontalHeader().sizeHint().height(),
-                table.frameWidth(),
+                blocks,
                 gui_window.OBJECTIVE_PANEL_MARGINS,
                 gui_window.OBJECTIVE_PANEL_SPACING,
             )
@@ -678,6 +865,7 @@ class TestMainWindowStartup:
             win._objective_table.setFont(font)
             win._objective_heading.setFont(font)
             win._objective_model.set_table(objective_test_table())
+            win._rebuild_objective_weights()
             win._fit_objective_panel()
             table = win._objective_table
             h: QHeaderView = table.horizontalHeader()
@@ -701,19 +889,18 @@ class TestMainWindowStartup:
                     )
                     widest = max(widest, hint.width())
                 assert h.sectionSize(c) >= widest
+            blocks = [
+                (
+                    win._objective_heading.sizeHint().width(),
+                    win._objective_heading.sizeHint().height(),
+                ),
+                win._objective_section_block(
+                    table,
+                    win._objective_weights_panel,
+                ),
+            ]
             width, height = gui_window.objective_panel_size(
-                win._objective_heading.sizeHint(),
-                [
-                    h.sectionSize(c)
-                    for c in range(win._objective_model.columnCount())
-                ],
-                [
-                    v.sectionSize(r)
-                    for r in range(win._objective_model.rowCount())
-                ],
-                v.sizeHint().width(),
-                h.sizeHint().height(),
-                table.frameWidth(),
+                blocks,
                 gui_window.OBJECTIVE_PANEL_MARGINS,
                 gui_window.OBJECTIVE_PANEL_SPACING,
             )
@@ -721,6 +908,107 @@ class TestMainWindowStartup:
                 win._objective_panel.width(),
                 win._objective_panel.height(),
             ) == (width, height)
+            # The weights grid is beside its table, so it adds to the
+            # panel's width, never to its height.
+            assert win._objective_weights_panel.sizeHint().width() > 0
+            assert (
+                win._objective_weights_panel.sizeHint().height()
+                <= win._objective_table_block(table)[1]
+            )
+        finally:
+            close_window(win)
+
+    def test_objective_panel_keeps_every_weight_visible_after_a_load_run(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A run with mass-flux objectives keeps both tables and both
+        weights grids fully readable at once.
+
+        The reactive transport case is the fullest the panel ever
+        gets: two tables, each with a weight spin box in every
+        searchable cell.  Stacking those weights under the tables made
+        a panel taller than a screen, whose bottom rows the user could
+        only reach by scrolling.  Each grid beside its own table keeps
+        the panel at the height of its two tables, so every cell and
+        every spin box is inside it.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            sections: list[tuple[QTableView, QWidget]] = [
+                (win._objective_table, win._objective_weights_panel),
+                (win._load_objective_table, win._load_objective_weights_panel),
+            ]
+            for table, weights_panel in sections:
+                # A grid beside its table adds width to the section,
+                # never height: the section is its table's own size.
+                assert not weights_panel.isHidden()
+                assert weights_panel.sizeHint().width() > 0
+                assert win._objective_section_block(table, weights_panel)[1] == (
+                    win._objective_table_block(table)[1]
+                )
+            blocks: list[tuple[int, int]] = [
+                (
+                    win._objective_heading.sizeHint().width(),
+                    win._objective_heading.sizeHint().height(),
+                ),
+                win._objective_section_block(*sections[0]),
+                (
+                    win._load_objective_heading.sizeHint().width(),
+                    win._load_objective_heading.sizeHint().height(),
+                ),
+                win._objective_section_block(*sections[1]),
+            ]
+            width, height = gui_window.objective_panel_size(
+                blocks,
+                gui_window.OBJECTIVE_PANEL_MARGINS,
+                gui_window.OBJECTIVE_PANEL_SPACING,
+            )
+            panel: QWidget = win._objective_panel
+            assert (panel.width(), panel.height()) == (width, height)
+            # Lay the window out for real (the offscreen window has no
+            # geometry until it is shown) and check the placed widgets:
+            # each section's table and its grid, and every spin box,
+            # sits inside the panel.  Nothing is left below it, where
+            # only scrolling would reach it.
+            win.show()
+            pump(50)
+            panel_rect: QRect = QRect(0, 0, panel.width(), panel.height())
+            widgets: list[QWidget] = [
+                widget
+                for table, weights_panel in sections
+                for widget in (table, weights_panel)
+            ]
+            spins: list[QDoubleSpinBox] = [
+                spin
+                for grid in (
+                    win._objective_weights_grid,
+                    win._load_objective_weights_grid,
+                )
+                for _, spin in weights_pairs(grid)
+            ]
+            assert spins
+            widgets += spins
+            for widget in widgets:
+                placed: QRect = QRect(widget.mapTo(panel, QPoint(0, 0)), widget.size())
+                assert placed.width() > 0 and placed.height() > 0
+                assert panel_rect.contains(placed), (
+                    f"{type(widget).__name__} falls outside the objective panel"
+                )
         finally:
             close_window(win)
 
@@ -756,6 +1044,7 @@ class TestMainWindowStartup:
             win._objective_table.setFont(font)
             win._objective_heading.setFont(font)
             win._objective_model.set_table(objective_test_table())
+            win._rebuild_objective_weights()
             win._fit_objective_panel()
             table = win._objective_table
             h: QHeaderView = table.horizontalHeader()
@@ -884,6 +1173,10 @@ class TestMainWindowStartup:
             assert win._save_action.isEnabled()
             # The restored results match the restored parameters.
             assert not win._run_action.isEnabled()
+            # Calibration is available in the restored mode from the
+            # start: the window never waits for a mode flip or a job
+            # to light the action up.
+            assert win._calibrate_action.isEnabled()
             panel: gui_param_panel.ParamPanel = win._param_panel
             assert panel.param_values()["proportion.1"] == pytest.approx(0.7)
             assert panel.current_bounds() == dict(input_data.bounds)
@@ -926,7 +1219,7 @@ class TestMainWindowStartup:
             "arr_to_results",
             fake_results_factory(calls, input_data),
         )
-        available: QRect = QRect(40, 30, 760, 560)
+        available: QRect = QRect(40, 30, 760, 780)
         monkeypatch.setattr(
             gui_window, "available_screen_geometry", lambda: available
         )
@@ -946,11 +1239,13 @@ class TestMainWindowStartup:
             assert win.isMaximized()
             # The deferred maximize did not corrupt the tracked
             # normal geometry: it holds the window's own restored
-            # height (the clamped 560), while the maximized client
+            # height (the clamped 780), while the maximized client
             # is the offscreen plugin's fake-screen area.  (The
-            # width cannot be pinned here: the plugin expands the
-            # shown window to the figures' minimum size hint, wider
-            # than the fake screen.)
+            # height is clamped by the screen, not by the window's
+            # own minimum, so the fake screen has to be taller than
+            # that; the width cannot be pinned here: the plugin
+            # expands the shown window to the figures' minimum size
+            # hint, wider than the fake screen.)
             normal: QRect | None = win._normal_geometry
             assert normal is not None
             assert normal.height() == clamped.height()
@@ -1078,6 +1373,9 @@ class TestMainWindowStartup:
             assert win._results.rt is None
             assert win._save_action.isEnabled()
             assert not win._run_action.isEnabled()
+            # Calibration is available in the restored mode (here:
+            # hydrology-only) from the start.
+            assert win._calibrate_action.isEnabled()
             assert win._status_label.text() == (
                 "Restored the most recent saved run; the figures were "
                 "built from its saved output."
@@ -1376,6 +1674,45 @@ class TestWindowMinimumSize:
         finally:
             close_window(win)
 
+    def test_minimum_hint_after_a_load_run_fits_the_default_size(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A reactive transport run with mass-flux objectives — the
+        fullest the objective panel ever gets — keeps the window's
+        minimum inside its default size.
+
+        The panel is the window's only fixed-size widget, so its
+        height is what the minimum is built from: a weights section
+        stacked under the tables (one row per selectable term) made
+        the panel taller than a screen, and the window could never be
+        squeezed onto one.  Each grid beside its own table is what
+        keeps the minimum short.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            assert win._load_objective_model.columnCount() > 0
+            minimum: QSize = win.minimumSizeHint()
+            assert minimum.width() <= gui_window.INITIAL_SIZE[0]
+            assert minimum.height() <= gui_window.INITIAL_SIZE[1]
+            assert win._objective_panel.height() <= minimum.height()
+        finally:
+            close_window(win)
+
 
 # ------------------------------------------------------------------ #
 # MainWindow: the View menu and the dock layout
@@ -1567,6 +1904,87 @@ class TestViewMenu:
             assert win._status_label.text() == "Dock layout reset."
         finally:
             close_window(win)
+
+    def test_restored_layout_reopens_a_closed_strip(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A run saved with every dock closed reopens with the strip.
+
+        The dock layout blob replays the saved session's per-dock
+        hidden flags onto the freshly built docks, but the *View*
+        toggles — all checked on a rebuild, since the figure set is
+        rebuilt from the saved results — are what actually survives
+        the round trip.  So a run saved with the figure strip closed
+        must not reopen invisible: the restore re-syncs the docks
+        with the toggles and the nine-tab strip comes back.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            win.show()
+            pump()
+            # Close every dock through its *View* toggle: this
+            # session ends with an empty figure strip, and the dock
+            # state it saves says so.
+            for action in figure_toggle_actions(win):
+                action.setChecked(False)
+            pump()
+            assert not any(
+                dock.isVisible() for dock in win._figure_panel.docks()
+            )
+            # `QByteArray.data()` is the bytes view of the saved state,
+            # which is what the window's own save writes into the state file.
+            blob: str = base64.b64encode(win.saveState().data()).decode(
+                "ascii"
+            )
+        finally:
+            close_window(win)
+
+        # `GuiState` is frozen: the blob joins the state by replace.
+        state: GuiState = dataclasses.replace(
+            full_state(input_data), dock_state=blob
+        )
+        write_saved_run(tmp_path, input_data, state)
+
+        win2 = gui_window.MainWindow(input_data)
+        try:
+            # The restore used the saved run: no model run followed.
+            assert len(calls) == 1
+            panel: gui_figure_panel.FigurePanel = win2._figure_panel
+            assert panel.page_count() == 9
+            win2.show()
+            pump()
+            docks: list[gui_figure_panel.FigureDock] = panel.docks()
+            assert all(
+                action.isChecked() for action in figure_toggle_actions(win2)
+            )
+            # The strip is open: the raised dock is laid out inside
+            # the window with all nine tabs, and the central widget
+            # starts below the figure area (the defect parks every
+            # dock off-window and lets the central widget fill it).
+            assert docks[0].isVisible()
+            assert all(dock.windowTitle() for dock in docks)
+            assert figure_tab_texts(win2) == panel._titles
+            assert visible_tab(win2) == (0, "Hydrology")
+            assert (
+                win2.centralWidget().geometry().top()
+                >= gui_figure_panel.FIGURE_MIN_HEIGHT
+            )
+        finally:
+            close_window(win2)
 
     def test_view_menu_tracks_mode_switch(
         self,
@@ -3358,8 +3776,10 @@ class TestParamPanel:
                 )
                 cells_by_row: dict[int, list[QWidget]] = {}
                 for cell in cells:
-                    row, _col, _span = group._grid_positions[id(cell)]
-                    cells_by_row.setdefault(row, []).append(cell)
+                    slot: gui_param_panel.GridSlot = group._grid_positions[
+                        id(cell)
+                    ]
+                    cells_by_row.setdefault(slot.row, []).append(cell)
 
                 row_bands: list[str] = []
                 for row in sorted(cells_by_row):
@@ -3374,9 +3794,8 @@ class TestParamPanel:
                     row_bands.append(band_of(row_cells[0]))
 
                 # The cell rows alternate between the theme's two
-                # bands and repeat every two rows; the zone and
-                # mineral headers between the rows do not disturb
-                # the alternation.
+                # bands and repeat every two rows; the row labels in
+                # the label column do not disturb the alternation.
                 assert row_bands[0] == band_a
                 for first, second in zip(row_bands, row_bands[1:]):
                     assert first != second
@@ -3384,7 +3803,8 @@ class TestParamPanel:
                     assert first == third
                 assert set(row_bands) == {band_a, band_b}
 
-                # The full-width zone headers stay undecorated.
+                # The zone labels stay undecorated: a row's name reads
+                # as the grid's gutter, not as one more cell.
                 headers: list[QLabel] = group.content().findChildren(
                     gui_param_panel.ZoneHeader
                 )
@@ -3420,6 +3840,166 @@ class TestParamPanel:
             assert box.objectName() == ""
         finally:
             panel.deleteLater()
+            pump()
+
+    def test_zone_label_shares_its_row(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """
+        Every zone's label holds the label column and its parameters
+        run to the right of it, on the label's own row.
+        """
+        panel = self._make_panel(input_data)
+        try:
+            spec = input_data.spec
+            for name in ("hydrology", "reactive"):
+                group: gui_param_panel.ThemedGroup = panel._groups[name]
+                assert group._label_column is True
+
+                labels: list[QLabel] = group.content().findChildren(
+                    gui_param_panel.ZoneHeader
+                )
+                assert labels
+                cells: list[QWidget] = group.content().findChildren(
+                    gui_param_panel.FreeCell
+                ) + group.content().findChildren(
+                    gui_param_panel.PinnedCell
+                )
+
+                # Each label is the leftmost block of its row block,
+                # and every cell of that block sits to its right.
+                for label in labels:
+                    slot: gui_param_panel.GridSlot = group._grid_positions[
+                        id(label)
+                    ]
+                    assert slot.column == gui_param_panel.LABEL_COLUMN
+                    assert slot.styled is False
+                    label_rows: set[int] = set(
+                        range(slot.row, slot.row + slot.row_span)
+                    )
+                    row_cells: list[QWidget] = [
+                        cell
+                        for cell in cells
+                        if group._grid_positions[id(cell)].row in label_rows
+                    ]
+                    assert row_cells, f"{label.text()} has no cells beside it"
+                    for cell in row_cells:
+                        cell_slot = group._grid_positions[id(cell)]
+                        assert cell_slot.column > gui_param_panel.LABEL_COLUMN
+                        assert cell_slot.row_span == 1
+
+                # One labelled row per zone (and, in the reactive
+                # group, one more per mineral of a reacting zone): no
+                # row is spent on a header above the cells.
+                cell_rows: set[int] = {
+                    position.row
+                    for position in group._grid_positions.values()
+                    if position.styled
+                }
+                expected_rows: int = len(spec.zones)
+                if name == "reactive":
+                    expected_rows += sum(
+                        len(input_data.network.mineral_names)
+                        for zone in spec.zones
+                        if spec.zone_configs[zone].do_reactions
+                    )
+                assert len(cell_rows) == expected_rows
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_mineral_labels_indent_under_their_zone(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """
+        A mineral's kinetic cells are labelled in the label column,
+        indented under the zone they belong to.
+        """
+        panel = self._make_panel(input_data)
+        try:
+            group: gui_param_panel.ThemedGroup = panel._groups["reactive"]
+            minerals: list[QLabel] = group.content().findChildren(
+                gui_param_panel.MineralHeader
+            )
+            assert minerals
+            zone_labels: list[QLabel] = group.content().findChildren(
+                gui_param_panel.ZoneHeader
+            )
+            assert zone_labels
+            for mineral in minerals:
+                slot: gui_param_panel.GridSlot = group._grid_positions[
+                    id(mineral)
+                ]
+                assert slot.column == gui_param_panel.LABEL_COLUMN
+                assert slot.styled is False
+                assert (
+                    mineral.contentsMargins().left()
+                    == gui_param_panel.MINERAL_LABEL_INDENT
+                )
+                assert mineral.contentsMargins().left() > max(
+                    zone.contentsMargins().left() for zone in zone_labels
+                )
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_labelled_row_wraps_under_its_label(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        A labelled row holding more cells than one line wraps, and its
+        label spans the rows it wraps onto.
+        """
+        group: gui_param_panel.ThemedGroup = gui_param_panel.ThemedGroup(
+            "Wrapping", HYDRO_THEME, grid_columns=2, label_column=True
+        )
+        try:
+            label: QLabel = QLabel("Zone")
+            cells: list[QWidget] = [QWidget() for _ in range(5)]
+            group.add_labelled_row(label, cells)
+
+            slot: gui_param_panel.GridSlot = group._grid_positions[id(label)]
+            assert (slot.row, slot.column, slot.row_span) == (
+                0,
+                gui_param_panel.LABEL_COLUMN,
+                3,
+            )
+            for offset, cell in enumerate(cells):
+                cell_slot: gui_param_panel.GridSlot = group._grid_positions[
+                    id(cell)
+                ]
+                assert (cell_slot.row, cell_slot.column) == (
+                    offset // 2,
+                    gui_param_panel.LABEL_COLUMN + 1 + offset % 2,
+                )
+
+            # The cursor left the whole block: the next cell added to
+            # the group starts a row of its own.
+            follower: QWidget = QWidget()
+            group.add_widget(follower)
+            follower_slot: gui_param_panel.GridSlot = group._grid_positions[
+                id(follower)
+            ]
+            assert (follower_slot.row, follower_slot.column) == (
+                3,
+                gui_param_panel.LABEL_COLUMN + 1,
+            )
+        finally:
+            group.deleteLater()
+            pump()
+
+    def test_labelled_row_needs_a_label_column(
+        self, qapp: QApplication
+    ) -> None:
+        """A group without a label column refuses a labelled row."""
+        group: gui_param_panel.ThemedGroup = gui_param_panel.ThemedGroup(
+            "Plain", RT_THEME, grid_columns=2
+        )
+        try:
+            with pytest.raises(ValueError, match="label column"):
+                group.add_labelled_row(QLabel("Zone"), [QWidget()])
+        finally:
+            group.deleteLater()
             pump()
 
     def test_unlock_restyles_cell(
@@ -3800,10 +4380,18 @@ class TestParamPanel:
                     panel._groups[name]._grid_columns
                     == gui_param_panel.GRID_COLUMNS
                 )
+            # The two groups that lay out whole zones name each of
+            # their rows in a label column; the groups holding a
+            # single short block do not.
+            for name in ("hydrology", "reactive"):
+                assert panel._groups[name]._label_column is True
+            for name in ("proportion", "initial"):
+                assert panel._groups[name]._label_column is False
             assert isinstance(
                 panel._plots_group._content_layout, QGridLayout
             )
             assert panel._plots_group._grid_columns == 2
+            assert panel._plots_group._label_column is False
 
             # Every group's title is left-aligned: the toggle is
             # sized to fit its text (`QToolButton` ignores the
@@ -4904,6 +5492,370 @@ class TestObjectiveSelection:
             win._mode_action.setChecked(False)
             assert win._objective_terms == frozenset({"Streamflow: KGE"})
             assert not win._objective_model.is_selected("DOC: KGE")
+        finally:
+            close_window(win)
+
+    def test_load_objectives_move_to_the_load_table(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A run that reports mass-flux objectives fills the second
+        table with them and shows its section, leaving the first
+        table the streamflow and concentration columns.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            assert table_headers(win._objective_model) == [
+                "Streamflow",
+                "DOC",
+                "DIC",
+                "Ca++",
+            ]
+            assert table_headers(win._load_objective_model) == [
+                "DOC load",
+                "DIC load",
+                "Ca++ load",
+            ]
+            assert not win._load_objective_heading.isHidden()
+            assert not win._load_objective_row.isHidden()
+            assert not win._load_objective_weights_panel.isHidden()
+        finally:
+            close_window(win)
+
+    def test_load_section_hidden_without_load_objectives(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A run with no mass-flux objectives leaves the load table
+        empty, and an empty load table hides its whole section: the
+        window keeps one table, as it did before load objectives
+        existed.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            assert win._load_objective_model.columnCount() == 0
+            assert win._load_objective_heading.isHidden()
+            assert win._load_objective_row.isHidden()
+            assert win._load_objective_weights_panel.isHidden()
+            assert table_headers(win._objective_model) == [
+                "Streamflow",
+                "DOC",
+                "DIC",
+                "Ca++",
+            ]
+        finally:
+            close_window(win)
+
+    def test_load_cell_toggles_its_term(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A left press on a load-table cell checks that mass-flux term
+        in the shared selection: the load table's own event filter
+        reaches the same handler as the main table's.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            model = win._load_objective_model
+            column: int = list(model._table.columns).index("DOC load")
+            index = model.index(0, column)
+            event = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(win._load_objective_table.visualRect(index).center()),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            qapp.sendEvent(win._load_objective_table.viewport(), event)
+            pump()
+            assert win._objective_terms == frozenset({"DOC load: KGE"})
+            assert model.is_selected("DOC load: KGE")
+            # The main table shares the selection and repaints it too.
+            assert win._objective_model.is_selected("DOC load: KGE")
+
+            qapp.sendEvent(win._load_objective_table.viewport(), event)
+            pump()
+            assert win._objective_terms == frozenset()
+            assert not model.is_selected("DOC load: KGE")
+        finally:
+            close_window(win)
+
+    def test_unset_selection_falls_back_without_load_terms(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        With load objectives present the selectable set includes
+        them, while the fallback an unset selection searches excludes
+        them: a mass-flux objective is opt-in.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            assert win._objective_terms is None
+            selectable: frozenset[str] = win._selectable_objective_terms()
+            assert {"Streamflow: KGE", "DOC: KGE", "DOC load: KGE"} <= selectable
+            fallback: frozenset[str] = win._fallback_objective_terms()
+            assert "DOC load: KGE" not in fallback
+            assert fallback == frozenset(
+                term
+                for term in selectable
+                if not term.split(": ", 1)[0].endswith(" load")
+            )
+            assert {"Streamflow: KGE", "DOC: KGE"} <= fallback
+        finally:
+            close_window(win)
+
+
+# ------------------------------------------------------------------ #
+# The objective weights grid: one coefficient per selectable term
+# ------------------------------------------------------------------ #
+
+
+class TestObjectiveWeights:
+    """The spin-box grids that weight each objective term."""
+
+    def test_grids_mirror_their_objective_tables(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        Every selectable term gets a spin box at its own table's
+        metric-and-target crossing, each defaulting to a weight of
+        1.0, and each grid labels exactly the rows and columns of its
+        table that have a selectable term.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            terms: list[str] = sorted(win._selectable_objective_terms())
+            assert terms  # the fake run reports searchable cells
+            pairs: list[tuple[str, QDoubleSpinBox]] = objective_weights_pairs(win)
+            labels: list[str] = [label for label, _ in pairs]
+            assert labels == terms
+            spins: list[QDoubleSpinBox] = [spin for _, spin in pairs]
+            assert all(spin.value() == pytest.approx(1.0) for spin in spins)
+            assert all(
+                win._objective_weight(term) == pytest.approx(1.0)
+                for term in terms
+            )
+            for table, model, grid, panel, heading in (
+                (
+                    win._objective_table,
+                    win._objective_model,
+                    win._objective_weights_grid,
+                    win._objective_weights_panel,
+                    win._objective_weights_heading,
+                ),
+                (
+                    win._load_objective_table,
+                    win._load_objective_model,
+                    win._load_objective_weights_grid,
+                    win._load_objective_weights_panel,
+                    win._load_objective_weights_heading,
+                ),
+            ):
+                assert not panel.isHidden()
+                assert not heading.isHidden()
+                targets: list[str]
+                metrics: list[str]
+                targets, metrics = grid_headings(grid)
+                assert targets == selectable_columns(win, model)
+                assert metrics == selectable_rows(win, model)
+                # One spin box per crossing of the grid's own labels:
+                # the grid is the table's shape, with no empty cell.
+                assert len(weights_pairs(grid)) == len(targets) * len(metrics)
+                # The grid sits beside its table, so it is what holds
+                # the section to the table's height rather than adding
+                # a row per term.
+                assert panel.sizeHint().height() <= win._objective_table_block(table)[1]
+        finally:
+            close_window(win)
+
+    def test_spin_box_weights_its_term_across_a_rebuild(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A spin box's value becomes its term's coefficient, and the
+        stored weight survives the grid's rebuild (which the tables'
+        contents trigger).
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            spin: QDoubleSpinBox = weights_spin_for_term(win, "DOC: KGE")
+            spin.setValue(2.5)
+            pump()
+            assert win._objective_weights["DOC: KGE"] == pytest.approx(2.5)
+            assert win._objective_weight("DOC: KGE") == pytest.approx(2.5)
+            assert win._objective_weight("Streamflow: KGE") == pytest.approx(
+                1.0
+            )
+
+            win._rebuild_objective_weights()
+            pump()
+            assert (
+                weights_spin_for_term(win, "DOC: KGE").value()
+                == pytest.approx(2.5)
+            )
+            assert (
+                weights_spin_for_term(win, "DOC load: KGE").value()
+                == pytest.approx(1.0)
+            )
+        finally:
+            close_window(win)
+
+    def test_grid_hidden_when_no_term_is_selectable(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        With no selectable term the weights grid holds no items, its
+        whole section hides, and the panel refits without that block
+        or the load block.
+        """
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data, load_rows=True),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump(50)
+            filled: int = win._objective_panel.height()
+            empty: pd.DataFrame = pd.DataFrame(
+                index=list(METRIC_LABELS.values())
+            )
+            win._objective_model.set_table(empty)
+            win._load_objective_model.set_table(empty)
+            win._rebuild_objective_weights()
+            pump()
+            # Qt never shrinks a `QGridLayout`'s row count, so the item
+            # count is what says each grid emptied, and each section's
+            # own visibility is what the panel's fit mirrors.
+            for grid, panel, heading in (
+                (
+                    win._objective_weights_grid,
+                    win._objective_weights_panel,
+                    win._objective_weights_heading,
+                ),
+                (
+                    win._load_objective_weights_grid,
+                    win._load_objective_weights_panel,
+                    win._load_objective_weights_heading,
+                ),
+            ):
+                assert grid.count() == 0
+                assert panel.isHidden()
+                assert heading.isHidden()
+            assert win._load_objective_row.isHidden()
+            assert win._load_objective_heading.isHidden()
+            blocks: list[tuple[int, int]] = [
+                (
+                    win._objective_heading.sizeHint().width(),
+                    win._objective_heading.sizeHint().height(),
+                ),
+                win._objective_section_block(
+                    win._objective_table,
+                    win._objective_weights_panel,
+                ),
+            ]
+            width, height = gui_window.objective_panel_size(
+                blocks,
+                gui_window.OBJECTIVE_PANEL_MARGINS,
+                gui_window.OBJECTIVE_PANEL_SPACING,
+            )
+            assert (
+                win._objective_panel.width(),
+                win._objective_panel.height(),
+            ) == (width, height)
+            assert height < filled
         finally:
             close_window(win)
 
@@ -6431,32 +7383,40 @@ class TestLineSearch:
 class TestCalibration:
     """The toolbar's *Calibrate* action and its differential-evolution job."""
 
-    def test_metric_keys_for_terms(self) -> None:
-        """Only the supported metrics map, in first-seen order."""
-        assert gui_calibration.metric_keys_for_terms(
+    def test_metric_weights_for_terms(self) -> None:
+        """Only the supported metrics map, in first-seen order, summed."""
+        assert gui_calibration.metric_weights_for_terms(
             [
                 "Streamflow: KGE",
                 "Streamflow: LogKGE",
                 "Streamflow: KGE",
                 "Streamflow: Bias",
                 "bogus",
-            ]
-        ) == ("kge", "log_kge")
+            ],
+            {"Streamflow: KGE": 3.0},
+        ) == {"kge": 6.0, "log_kge": 1.0}
+
+    def test_metric_weights_for_terms_sums_shared_metric_keys(self) -> None:
+        """A concentration term and its load term share one metric key."""
+        assert gui_calibration.metric_weights_for_terms(
+            ["DOC: NSE", "DOC load: NSE", "DIC load: KGE"],
+            {"DOC load: NSE": 2.5},
+        ) == {"nse": 3.5, "kge": 1.0}
 
     def test_objective_score(
         self, input_data: gui_data.GuiInputData
     ) -> None:
-        """The score negates the equal-weighted metric sum."""
+        """The score negates the weighted metric sum."""
         hydro, _rt = synthetic_results(input_data)
         expected: float = -float(
-            hydro.objective_functions["kge"]
+            2.0 * hydro.objective_functions["kge"]
             + hydro.objective_functions["nse"]
         )
         assert gui_calibration.objective_score(
-            hydro, ("kge", "nse")
+            hydro, {"kge": 2.0, "nse": 1.0}
         ) == pytest.approx(expected)
         assert (
-            gui_calibration.objective_score(hydro, ("bogus",))
+            gui_calibration.objective_score(hydro, {"bogus": 1.0})
             == float("inf")
         )
 
@@ -6495,7 +7455,7 @@ class TestCalibration:
             metric = kwargs["metric"]
             assert callable(metric)
             assert metric(hydro) == gui_calibration.objective_score(
-                hydro, ("kge", "nse")
+                hydro, {"kge": 1.0, "nse": 1.0}
             )
             return (
                 {free_name: free_high},
@@ -6566,9 +7526,10 @@ class TestCalibration:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """
-        The button is available only in hydrology-only mode; a
-        finished calibration adopts the best parameters, refreshes
-        the results, and saves the run.
+        The button is available in both run modes; cancelling the
+        full-mode options dialog starts nothing, and a finished
+        hydrology-only calibration adopts the best parameters,
+        refreshes the results, and saves the run.
         """
         calls: list[np.ndarray] = []
         full_fake = fake_results_factory(calls, input_data)
@@ -6584,15 +7545,19 @@ class TestCalibration:
                 lambda: win._worker is None and win._results is not None
             )
             pump()
-            # Full mode: the action is disabled and the direct call
-            # is refused with a message.
-            assert not win._calibrate_action.isEnabled()
-            win._on_calibrate_clicked()
-            assert win._status_label.text() == (
-                "Calibration optimizes the hydrology model only; "
-                "switch the toolbar's *Hydrology only* toggle on."
+            # Full mode: the action is available, and cancelling the
+            # full-mode options dialog starts no job and shows no
+            # pause controls.
+            monkeypatch.setattr(
+                gui_window,
+                "ask_rt_calibration_settings",
+                lambda _parent, _bounds: None,
             )
+            assert win._calibrate_action.isEnabled()
+            win._on_calibrate_clicked()
             assert win._worker is None
+            assert not win._pause_calibration_button.isVisible()
+            assert not win._finish_calibration_button.isVisible()
 
             # Hydrology-only mode: the action comes up after its run.
             win._mode_action.setChecked(True)
@@ -6667,6 +7632,937 @@ class TestCalibration:
             assert len(saved) == 1
             assert saved[0].name in win._status_label.text()
             assert win._calibrate_action.isEnabled()
+        finally:
+            close_window(win)
+
+
+# ------------------------------------------------------------------ #
+# Full-mode differential-evolution calibration
+# ------------------------------------------------------------------ #
+
+
+# The parameters these tests let the job search.  Every other parameter is
+# pinned, which fixes the population at `RT_MEMBERS` members: one generation
+# is `RT_MEMBERS` fake model runs, so a whole calibration job costs little
+# more than the synthetic frames its points are scored from.
+RT_VARIED: tuple[str, ...] = ("surface_hs.fc", "ground_hs.k")
+RT_TERM: str = "Streamflow: KGE"
+RT_GENERATIONS: int = 2
+RT_POPULATION_SIZE: int = 5
+RT_MEMBERS: int = RT_POPULATION_SIZE * len(RT_VARIED)
+RT_SEED: int = 7
+# The surrogate optimum sits a quarter of the way into each searched range.
+RT_TARGET_FRACTION: float = 0.25
+
+
+def rt_search_bounds(
+    input_data: gui_data.GuiInputData,
+    varied: Sequence[str],
+    width: float,
+) -> dict[str, tuple[float, float]]:
+    """
+    Bounds that search `varied` and pin everything else.
+
+    Each searched parameter gets a range of `width` around the midpoint of
+    its default range; every other parameter is pinned at its default
+    midpoint, which is what makes the job's population small enough for the
+    tests to run every generation in-process.
+
+    Args:
+        input_data: The inputs whose bounds the job searches.
+        varied: The parameters to search.
+        width: The half-width of each searched parameter's range.
+
+    Returns:
+        The (lower, upper) bounds of every parameter, keyed by name.
+    """
+    midpoints: dict[str, float] = {
+        name: 0.5 * (float(low) + float(high))
+        for name, (low, high) in input_data.bounds.items()
+    }
+    return {
+        name: (
+            midpoints[name] - width,
+            midpoints[name] + width,
+        )
+        if name in varied
+        else (midpoints[name], midpoints[name])
+        for name in input_data.bounds
+    }
+
+
+def rt_search_targets(
+    varied: Sequence[str],
+    bounds: dict[str, tuple[float, float]],
+) -> dict[str, float]:
+    """
+    The surrogate optimum the calibration tests search for.
+
+    Args:
+        varied: The searched parameter names.
+        bounds: The bounds of every parameter.
+
+    Returns:
+        Each searched parameter's best value, `RT_TARGET_FRACTION` of the
+        way into its range.
+    """
+    return {
+        name: low + RT_TARGET_FRACTION * (high - low)
+        for name, (low, high) in bounds.items()
+        if name in varied
+    }
+
+
+def rt_point_distance(
+    point: np.ndarray,
+    keys: Sequence[str],
+    varied: Sequence[str],
+    bounds: dict[str, tuple[float, float]],
+    targets: dict[str, float],
+) -> float:
+    """
+    How far a point's searched parameters sit from the surrogate optimum.
+
+    The mean squared distance of each searched parameter from its target,
+    scaled by that parameter's range width so the measure does not depend on
+    the parameters' units.  A point at the optimum scores 0.0.
+
+    Args:
+        point: The full parameter vector, in `keys` order.
+        keys: The parameter names, in vector order.
+        varied: The searched parameter names.
+        bounds: The bounds of every parameter.
+        targets: The surrogate optimum's value of each searched parameter.
+
+    Returns:
+        The mean squared distance, in units of range width.
+    """
+    return sum(
+        (
+            (float(point[keys.index(name)]) - targets[name])
+            / (bounds[name][1] - bounds[name][0])
+        )
+        ** 2
+        for name in varied
+    ) / len(varied)
+
+
+def rt_pool_evaluator(
+    input_data: gui_data.GuiInputData,
+    keys: Sequence[str],
+    varied: Sequence[str],
+    bounds: dict[str, tuple[float, float]],
+    targets: dict[str, float],
+) -> Callable[[np.ndarray, str], gui_data.GuiRunResults]:
+    """
+    A pool evaluator whose run reports how far its point is from the optimum.
+
+    The model is never run: the evaluator hands back the synthetic results
+    with ``Streamflow: KGE`` replaced by ``1 - rt_point_distance``, so the
+    job's objective (the negated sum of the checked terms) is the distance
+    up to a constant.  The job therefore searches a known optimum, and the
+    tests can check what it converged toward.  Every other objective term
+    keeps its synthetic value; the tests do not select those.
+
+    Args:
+        input_data: The inputs the job is calibrated against.
+        keys: The parameter names, in vector order.
+        varied: The searched parameter names.
+        bounds: The bounds of every parameter.
+        targets: The surrogate optimum's value of each searched parameter.
+
+    Returns:
+        The (point, mode) → results callable a `FakeRunSession` maps.
+    """
+    hydro, rt = synthetic_results(input_data)
+
+    def evaluate(
+        point: np.ndarray,
+        mode: str,
+    ) -> gui_data.GuiRunResults:
+        assert mode == MODE_FULL
+        objectives: pd.Series = hydro.objective_functions.copy()
+        objectives["kge"] = 1.0 - rt_point_distance(
+            point, keys, varied, bounds, targets
+        )
+        return gui_data.GuiRunResults(
+            dataclasses.replace(hydro, objective_functions=objectives), rt
+        )
+
+    return evaluate
+
+
+def rt_calibration_worker(
+    input_data: gui_data.GuiInputData,
+    bounds: dict[str, tuple[float, float]],
+    settings: gui_rt_calibration.RtCalibrationSettings,
+) -> gui_rt_calibration.RtCalibrationWorker:
+    """
+    A full-mode calibration job at the packaged record, with `bounds`.
+
+    Args:
+        input_data: The inputs the job is calibrated against.
+        bounds: The bounds the job searches.
+        settings: The optimizer options.
+
+    Returns:
+        The worker, unstarted, for driving directly or in a thread.
+    """
+    return gui_rt_calibration.RtCalibrationWorker(
+        midpoint_vector(input_data),
+        input_data,
+        bounds,
+        [RT_TERM],
+        settings,
+        str(gui_data.DEFAULT_CSV_PATH),
+    )
+
+
+def rt_calibration_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    input_data: gui_data.GuiInputData,
+    sessions: list[FakeRunSession],
+    gate_path: Path,
+    generations: int,
+) -> tuple[gui_window.MainWindow, dict[str, tuple[float, float]]]:
+    """
+    A full-mode window primed to start a faked full-mode calibration.
+
+    The window's own runs are the in-process fakes; its calibration job's
+    model-run pool is a `FakeRunSession` whose batches block until
+    `gate_path` appears, which is how the tests get the job reliably inside
+    a generation before they press *Pause calibration* or *Finish now*.  The
+    options dialog answers with `generations` generations and the standard
+    test population, and the panel pins every parameter but `RT_VARIED`, so
+    one generation is exactly `RT_MEMBERS` runs.  The window is shown (Qt
+    reports a control as visible only when its window is), and the caller
+    clicks the *Calibrate* button itself.
+
+    Args:
+        monkeypatch: The pytest fixture doing the patching.
+        tmp_path: The directory to work (and save) in.
+        input_data: The window's inputs.
+        sessions: Collects the calibration job's fake run pools.
+        gate_path: The file the job's batches wait for.
+        generations: The generation budget the dialog reports.
+
+    Returns:
+        The window and the bounds its panel now shows.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        gui_window, "arr_to_results", fake_results_factory(None, input_data)
+    )
+    keys: list[str] = list(input_data.bounds)
+    bounds: dict[str, tuple[float, float]] = rt_search_bounds(
+        input_data, RT_VARIED, 2.0
+    )
+    patch_pool_sessions(
+        monkeypatch,
+        gui_rt_calibration,
+        rt_pool_evaluator(
+            input_data, keys, RT_VARIED, bounds, rt_search_targets(RT_VARIED, bounds)
+        ),
+        sessions,
+        gate_path=gate_path,
+    )
+    monkeypatch.setattr(
+        gui_window,
+        "ask_rt_calibration_settings",
+        lambda _parent, _bounds: gui_rt_calibration.RtCalibrationSettings(
+            generations=generations,
+            population_size=RT_POPULATION_SIZE,
+            seed=RT_SEED,
+        ),
+    )
+    win: gui_window.MainWindow = gui_window.MainWindow(input_data)
+    # The controls these tests watch are only "visible" when the window
+    # itself is shown; the offscreen platform shows it without a screen.
+    win.show()
+    wait_until(lambda: win._worker is None and win._results is not None)
+    pump()
+    win._param_panel.restore_state(
+        {name: 0.5 * (low + high) for name, (low, high) in bounds.items()},
+        bounds,
+    )
+    terms: frozenset[str] = frozenset({RT_TERM})
+    win._objective_terms = terms
+    win._objective_model.set_selected(terms)
+    return win, bounds
+
+
+class TestRtCalibration:
+    """The full-mode calibration job, its options, and its pause controls."""
+
+    def test_objective_of_run_negates_the_checked_terms(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """
+        The job minimizes the negative of the sum the window maximizes,
+        over the selected terms only.
+        """
+        hydro, rt = synthetic_results(input_data)
+        results: gui_data.GuiRunResults = gui_data.GuiRunResults(hydro, rt)
+        terms: list[str] = [RT_TERM, "Streamflow: NSE"]
+        assert gui_rt_calibration.objective_of_run(results, terms) == -(
+            float(hydro.objective_functions["kge"])
+            + float(hydro.objective_functions["nse"])
+        )
+        assert gui_rt_calibration.objective_of_run(
+            results, [RT_TERM]
+        ) == pytest.approx(-float(hydro.objective_functions["kge"]))
+        # A term's weight scales only that term's contribution.
+        assert gui_rt_calibration.objective_of_run(
+            results, terms, {RT_TERM: 2.0, "Streamflow: NSE": 0.5}
+        ) == pytest.approx(
+            -(
+                2.0 * float(hydro.objective_functions["kge"])
+                + 0.5 * float(hydro.objective_functions["nse"])
+            )
+        )
+
+    def test_objective_of_run_is_infinite_for_an_unscoreable_run(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """
+        A term the run did not report, or a non-finite one, is never a
+        score: the point gets infinity, which no scored point loses to.
+        """
+        hydro, rt = synthetic_results(input_data)
+        results: gui_data.GuiRunResults = gui_data.GuiRunResults(hydro, rt)
+        assert gui_rt_calibration.objective_of_run(results, ["bogus: KGE"]) == (
+            float("inf")
+        )
+        # A hydrology-only run has no river-species terms to score.
+        hydro_only: gui_data.GuiRunResults = gui_data.GuiRunResults(hydro, None)
+        assert gui_rt_calibration.objective_of_run(hydro_only, ["DOC: KGE"]) == (
+            float("inf")
+        )
+        broken: pd.Series = hydro.objective_functions.copy()
+        broken["kge"] = float("nan")
+        nan_results: gui_data.GuiRunResults = gui_data.GuiRunResults(
+            dataclasses.replace(hydro, objective_functions=broken), rt
+        )
+        assert gui_rt_calibration.objective_of_run(nan_results, [RT_TERM]) == (
+            float("inf")
+        )
+
+    def test_options_defer_the_updates_and_leave_polishing_to_the_line_search(
+        self,
+    ) -> None:
+        """
+        The dialog's settings become library options that evolve whole
+        generations and never let the optimizer score a point on its own.
+        """
+        options: pt.CalibrationOptions = (
+            gui_rt_calibration.rt_calibration_options(
+                gui_rt_calibration.RtCalibrationSettings(
+                    generations=6, population_size=3, seed=5
+                )
+            )
+        )
+        assert options.maxiter == 6
+        assert options.popsize == 3
+        assert options.seed == 5
+        assert options.polish is False
+        assert options.updating == "deferred"
+
+    def test_dialog_counts_the_searched_parameters(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        The dialog states how many parameters the job will vary and pin,
+        and its controls carry (and keep) the settings.
+        """
+        bounds: dict[str, tuple[float, float]] = {
+            "a": (0.0, 1.0),
+            "b": (2.0, 2.0),
+            "c": (0.0, 0.5),
+            "d": (-1.0, 1.0),
+        }
+        dialog: gui_rt_calibration.RtCalibrationDialog = (
+            gui_rt_calibration.RtCalibrationDialog(
+                None,
+                bounds,
+                gui_rt_calibration.RtCalibrationSettings(
+                    generations=4, population_size=6, seed=3
+                ),
+            )
+        )
+        assert dialog.windowTitle() == (
+            "Calibrate hydrology and reactive transport"
+        )
+        summary: str = " ".join(
+            label.text() for label in dialog.findChildren(QLabel)
+        )
+        assert "3 varied, 1 pinned" in summary
+        assert "paused only between generations" in summary
+        assert dialog.settings() == gui_rt_calibration.RtCalibrationSettings(
+            generations=4, population_size=6, seed=3
+        )
+        assert dialog._population_size.minimum() == 5
+        assert dialog._seed.maximum() == gui_rt_calibration.MAX_SEED
+        dialog._generations.setValue(9)
+        assert dialog.settings().generations == 9
+
+    def test_worker_runs_whole_generations_in_one_warm_pool(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        One generation is one batch of runs, the whole job reuses one warm
+        pool, the searched bounds are never left, and the job reports its
+        best point and score.
+        """
+        keys: list[str] = list(input_data.bounds)
+        x: np.ndarray = midpoint_vector(input_data)
+        bounds: dict[str, tuple[float, float]] = rt_search_bounds(
+            input_data, RT_VARIED, 2.0
+        )
+        targets: dict[str, float] = rt_search_targets(RT_VARIED, bounds)
+        sessions: list[FakeRunSession] = []
+        patch_pool_sessions(
+            monkeypatch,
+            gui_rt_calibration,
+            rt_pool_evaluator(input_data, keys, RT_VARIED, bounds, targets),
+            sessions,
+        )
+        worker: gui_rt_calibration.RtCalibrationWorker = rt_calibration_worker(
+            input_data,
+            bounds,
+            gui_rt_calibration.RtCalibrationSettings(
+                generations=RT_GENERATIONS,
+                population_size=RT_POPULATION_SIZE,
+                seed=RT_SEED,
+            ),
+        )
+        steps: list[tuple[int, int]] = []
+        lines: list[str] = []
+        paused: list[bool] = []
+        worker.progress_step.connect(lambda done, total: steps.append((done, total)))
+        worker.progress_line.connect(lines.append)
+        worker.paused_changed.connect(paused.append)
+
+        outcome: gui_calibration.CalibrationOutcome = worker._compute()
+
+        assert outcome.error is None
+        assert outcome.results is not None
+        assert outcome.results.rt is not None
+        assert outcome.terms == [RT_TERM]
+        assert outcome.mode == MODE_FULL
+        # One pool for the whole job, closed when it ended: three
+        # generations' batches, then the best point run on its own.
+        assert len(sessions) == 1
+        batches: list[list[np.ndarray]] = sessions[0].batches
+        assert [len(batch) for batch in batches] == [RT_MEMBERS] * (
+            RT_GENERATIONS + 1
+        ) + [1]
+        assert sessions[0].closed
+        # Every point the optimizer asked for is inside the bounds, and a
+        # pinned parameter keeps the value the panel shows it at.
+        for batch in batches:
+            for point in batch:
+                for name in RT_VARIED:
+                    low, high = bounds[name]
+                    assert low - 1e-9 <= float(point[keys.index(name)]) <= high + 1e-9
+                for name, (low, high) in bounds.items():
+                    if name not in RT_VARIED:
+                        assert float(point[keys.index(name)]) == pytest.approx(
+                            float(x[keys.index(name)])
+                        )
+                        assert float(point[keys.index(name)]) == pytest.approx(low)
+        # Progress counts generations, and the job's cost is named up front.
+        assert steps == [(0, RT_GENERATIONS)] + [
+            (done, RT_GENERATIONS) for done in (1, 2)
+        ]
+        assert lines[0] == (
+            f"{len(RT_VARIED)} varied parameters, {RT_MEMBERS} model runs "
+            "per generation"
+        )
+        assert lines[1].startswith("generation 1/2")
+        assert paused == []
+        assert outcome.evaluations == RT_MEMBERS * (RT_GENERATIONS + 1)
+        # The job's score is the best score of any point it ran, and the
+        # final run is that point.
+        best_score: float = max(
+            1.0
+            - rt_point_distance(point, keys, RT_VARIED, bounds, targets)
+            for batch in batches[: RT_GENERATIONS + 1]
+            for point in batch
+        )
+        assert outcome.best_value == pytest.approx(best_score)
+        assert outcome.x_best is not None
+        assert outcome.x_best == pytest.approx(batches[-1][0])
+
+    def test_worker_pause_lands_on_a_boundary_and_changes_nothing(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A pause asked for in the middle of a generation stops the job at
+        the end of that generation, and the resumed job ends on exactly
+        what the same job with no pause ends on.
+        """
+        keys: list[str] = list(input_data.bounds)
+        bounds: dict[str, tuple[float, float]] = rt_search_bounds(
+            input_data, RT_VARIED, 2.0
+        )
+        targets: dict[str, float] = rt_search_targets(RT_VARIED, bounds)
+        settings: gui_rt_calibration.RtCalibrationSettings = (
+            gui_rt_calibration.RtCalibrationSettings(
+                generations=RT_GENERATIONS,
+                population_size=RT_POPULATION_SIZE,
+                seed=RT_SEED,
+            )
+        )
+        score_point: Callable[
+            [np.ndarray, str], gui_data.GuiRunResults
+        ] = rt_pool_evaluator(input_data, keys, RT_VARIED, bounds, targets)
+        # The job holds on a middle point of the generation under way, so
+        # the pause is asked for while that generation is really running.
+        hold_at: int = RT_MEMBERS + RT_MEMBERS // 2
+        inside_generation: threading.Event = threading.Event()
+        released: threading.Event = threading.Event()
+        runs: list[int] = [0]
+
+        def hold_one(
+            point: np.ndarray,
+            mode: str,
+        ) -> gui_data.GuiRunResults:
+            runs[0] += 1
+            if runs[0] == hold_at:
+                inside_generation.set()
+                assert released.wait(30.0)
+            return score_point(point, mode)
+
+        sessions: list[FakeRunSession] = []
+        patch_pool_sessions(monkeypatch, gui_rt_calibration, hold_one, sessions)
+        worker: gui_rt_calibration.RtCalibrationWorker = rt_calibration_worker(
+            input_data, bounds, settings
+        )
+        outcomes: list[gui_calibration.CalibrationOutcome] = []
+        paused: list[bool] = []
+        worker.finished_calibration.connect(outcomes.append)
+        worker.paused_changed.connect(paused.append)
+        worker.start()
+        try:
+            wait_until(lambda: inside_generation.is_set())
+            worker.request_pause()
+            released.set()
+            wait_until(lambda: worker.is_paused())
+            # Nothing was cut in half: the generation the job was running
+            # evaluated all of its points, and no other one started.
+            assert [len(batch) for batch in sessions[0].batches] == [
+                RT_MEMBERS,
+                RT_MEMBERS,
+            ]
+            assert paused == [True]
+            assert worker.isRunning()
+            worker.resume()
+            wait_until(lambda: bool(outcomes))
+        finally:
+            # A job left paused by a failing assertion must not outlive it.
+            worker.finish_now()
+            worker.wait(10_000)
+
+        outcome: gui_calibration.CalibrationOutcome = outcomes[0]
+        assert outcome.error is None
+        assert paused == [True, False]
+        batches: list[list[np.ndarray]] = sessions[0].batches
+        assert [len(batch) for batch in batches] == [RT_MEMBERS] * (
+            RT_GENERATIONS + 1
+        ) + [1]
+        assert outcome.evaluations == RT_MEMBERS * (RT_GENERATIONS + 1)
+
+        # The same job, same seed, never paused: point for point identical.
+        plain_sessions: list[FakeRunSession] = []
+        patch_pool_sessions(
+            monkeypatch, gui_rt_calibration, score_point, plain_sessions
+        )
+        plain: gui_calibration.CalibrationOutcome = rt_calibration_worker(
+            input_data, bounds, settings
+        )._compute()
+        assert plain.error is None
+        assert plain.x_best is not None and outcome.x_best is not None
+        assert bool(np.array_equal(plain.x_best, outcome.x_best))
+        assert plain.best_value == outcome.best_value
+        assert plain.evaluations == outcome.evaluations
+        assert plain.best_value == pytest.approx(
+            max(
+                1.0
+                - rt_point_distance(point, keys, RT_VARIED, bounds, targets)
+                for batch in plain_sessions[0].batches[: RT_GENERATIONS + 1]
+                for point in batch
+            )
+        )
+
+    def test_worker_finish_now_ends_a_paused_job_at_its_boundary(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        *Finish now* also works while the job is paused: it resumes into the
+        finish, keeps the generations that already ran, and reports the best
+        point found so far.
+        """
+        keys: list[str] = list(input_data.bounds)
+        bounds: dict[str, tuple[float, float]] = rt_search_bounds(
+            input_data, RT_VARIED, 2.0
+        )
+        targets: dict[str, float] = rt_search_targets(RT_VARIED, bounds)
+        score_point: Callable[
+            [np.ndarray, str], gui_data.GuiRunResults
+        ] = rt_pool_evaluator(input_data, keys, RT_VARIED, bounds, targets)
+        hold_at: int = RT_MEMBERS + RT_MEMBERS // 2
+        inside_generation: threading.Event = threading.Event()
+        released: threading.Event = threading.Event()
+        runs: list[int] = [0]
+
+        def hold_one(point: np.ndarray, mode: str) -> gui_data.GuiRunResults:
+            runs[0] += 1
+            if runs[0] == hold_at:
+                inside_generation.set()
+                assert released.wait(30.0)
+            return score_point(point, mode)
+
+        sessions: list[FakeRunSession] = []
+        patch_pool_sessions(monkeypatch, gui_rt_calibration, hold_one, sessions)
+        worker: gui_rt_calibration.RtCalibrationWorker = rt_calibration_worker(
+            input_data,
+            bounds,
+            gui_rt_calibration.RtCalibrationSettings(
+                generations=RT_GENERATIONS,
+                population_size=RT_POPULATION_SIZE,
+                seed=RT_SEED,
+            ),
+        )
+        outcomes: list[gui_calibration.CalibrationOutcome] = []
+        paused: list[bool] = []
+        worker.finished_calibration.connect(outcomes.append)
+        worker.paused_changed.connect(paused.append)
+        worker.start()
+        try:
+            wait_until(lambda: inside_generation.is_set())
+            worker.request_pause()
+            released.set()
+            wait_until(lambda: worker.is_paused())
+            worker.finish_now()
+            wait_until(lambda: bool(outcomes))
+        finally:
+            worker.finish_now()
+            worker.wait(10_000)
+
+        outcome: gui_calibration.CalibrationOutcome = outcomes[0]
+        assert outcome.error is None
+        assert paused == [True, False]
+        assert not worker.is_paused()
+        # The generation under way finished, the job stopped there, and its
+        # best point got the run the outcome's results come from.
+        assert [len(batch) for batch in sessions[0].batches] == [
+            RT_MEMBERS,
+            RT_MEMBERS,
+            1,
+        ]
+        assert outcome.evaluations == 2 * RT_MEMBERS
+        assert outcome.results is not None and outcome.results.rt is not None
+        assert outcome.x_best is not None
+        assert outcome.x_best == pytest.approx(sessions[0].batches[-1][0])
+
+    def test_worker_reports_a_job_in_which_no_point_is_scoreable(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        When every run fails, the job says so instead of adopting a point,
+        and still closes the pool it opened.
+        """
+        keys: list[str] = list(input_data.bounds)
+        bounds: dict[str, tuple[float, float]] = rt_search_bounds(
+            input_data, RT_VARIED, 2.0
+        )
+
+        def failing(point: np.ndarray, mode: str) -> gui_data.GuiRunResults:
+            raise RuntimeError("the model run failed")
+
+        sessions: list[FakeRunSession] = []
+        patch_pool_sessions(monkeypatch, gui_rt_calibration, failing, sessions)
+        outcome: gui_calibration.CalibrationOutcome = rt_calibration_worker(
+            input_data,
+            bounds,
+            gui_rt_calibration.RtCalibrationSettings(
+                generations=RT_GENERATIONS,
+                population_size=RT_POPULATION_SIZE,
+                seed=RT_SEED,
+            ),
+        )._compute()
+
+        assert outcome.error is not None
+        assert "No calibrated point produced a scoreable run" in outcome.error
+        assert outcome.x_best is None
+        assert outcome.results is None
+        assert outcome.mode == MODE_FULL
+        # Nothing scored, so the solver re-evaluated the whole population on
+        # every generation: the job reports the runs it really made.
+        assert outcome.evaluations >= RT_MEMBERS * (RT_GENERATIONS + 1)
+        assert sessions[0].closed
+
+    def test_worker_refuses_a_job_with_nothing_to_search(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A parameter vector with every cell pinned is refused before any
+        model run is opened.
+        """
+        bounds: dict[str, tuple[float, float]] = {
+            name: (float(low), float(low))
+            for name, (low, _high) in input_data.bounds.items()
+        }
+        sessions: list[FakeRunSession] = []
+        patch_pool_sessions(
+            monkeypatch,
+            gui_rt_calibration,
+            rt_pool_evaluator(
+                input_data,
+                list(input_data.bounds),
+                RT_VARIED,
+                bounds,
+                rt_search_targets(RT_VARIED, bounds),
+            ),
+            sessions,
+        )
+        outcome: gui_calibration.CalibrationOutcome = rt_calibration_worker(
+            input_data,
+            bounds,
+            gui_rt_calibration.RtCalibrationSettings(
+                generations=1, population_size=RT_POPULATION_SIZE, seed=RT_SEED
+            ),
+        )._compute()
+
+        assert outcome.error is not None
+        assert "No parameters to calibrate" in outcome.error
+        assert sessions == []
+
+    def test_window_pause_and_resume_controls_follow_the_job(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        *Pause calibration* waits for the generation under way to finish,
+        becomes *Resume calibration* only once the job has stopped at that
+        boundary, and the resumed job ends normally and adopts its point.
+        """
+        sessions: list[FakeRunSession] = []
+        win, bounds = rt_calibration_window(
+            monkeypatch,
+            tmp_path,
+            input_data,
+            sessions,
+            tmp_path / "gate",
+            RT_GENERATIONS,
+        )
+        try:
+            win._on_calibrate_clicked()
+            pause: QPushButton = win._pause_calibration_button
+            finish: QPushButton = win._finish_calibration_button
+            assert pause.isVisible() and pause.isEnabled()
+            assert pause.text() == "Pause calibration"
+            assert finish.isVisible() and finish.isEnabled()
+            assert win._progress_bar.maximum() == RT_GENERATIONS
+            assert "Calibrating the hydrology and reactive-transport" in (
+                win._status_label.text()
+            )
+
+            # The job is inside its first generation, holding at the gate.
+            wait_until(lambda: bool(sessions) and bool(sessions[0].batches))
+            pause.click()
+            assert "Pausing the calibration" in win._status_label.text()
+            assert "after the generation it is running now" in (
+                win._status_label.text()
+            )
+            assert not pause.isEnabled()
+            (tmp_path / "gate").touch()
+
+            # The button cannot flip back until the job has really stopped.
+            wait_until(
+                lambda: pause.isEnabled() and pause.text() == "Resume calibration"
+            )
+            assert [len(batch) for batch in sessions[0].batches] == [
+                RT_MEMBERS,
+                RT_MEMBERS,
+            ]
+            assert win._progress_bar.value() == 1
+            assert "Calibration in progress" in win._status_label.text()
+            assert win._worker is not None and win._worker.isRunning()
+
+            pause.click()
+            assert "Calibration resumed: evolving the next generation" in (
+                win._status_label.text()
+            )
+            wait_until(lambda: "Calibration finished" in win._status_label.text())
+            pump()
+            assert pause.text() == "Pause calibration"
+            assert not pause.isVisible() and not finish.isVisible()
+            assert win._worker is None
+            assert sessions[0].closed
+            assert [len(batch) for batch in sessions[0].batches] == [
+                RT_MEMBERS,
+                RT_MEMBERS,
+                RT_MEMBERS,
+                1,
+            ]
+            assert f"after {RT_MEMBERS * (RT_GENERATIONS + 1)} evaluations" in (
+                win._status_label.text()
+            )
+            assert win._last_run_mode == MODE_FULL
+            assert win._calibrate_action.isEnabled()
+            values: dict[str, float] = win._param_panel.param_values()
+            for name in RT_VARIED:
+                assert bounds[name][0] <= values[name] <= bounds[name][1]
+            for name, (low, high) in bounds.items():
+                if name not in RT_VARIED:
+                    assert values[name] == pytest.approx(0.5 * (low + high))
+        finally:
+            close_window(win)
+
+    def test_window_finish_now_stops_at_the_next_generation(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        *Finish now* ends the job after the generation under way, keeps the
+        best point found so far, and cannot be undone.
+        """
+        sessions: list[FakeRunSession] = []
+        win, bounds = rt_calibration_window(
+            monkeypatch,
+            tmp_path,
+            input_data,
+            sessions,
+            tmp_path / "gate",
+            5,
+        )
+        try:
+            win._on_calibrate_clicked()
+            wait_until(lambda: bool(sessions) and bool(sessions[0].batches))
+            pause: QPushButton = win._pause_calibration_button
+            finish: QPushButton = win._finish_calibration_button
+            finish.click()
+            assert "Finishing the calibration" in win._status_label.text()
+            assert "after the generation it is running now" in (
+                win._status_label.text()
+            )
+            assert not pause.isEnabled() and not finish.isEnabled()
+            (tmp_path / "gate").touch()
+
+            wait_until(lambda: "Calibration finished" in win._status_label.text())
+            pump()
+            # Generation 1 finished, the job stopped there, and its best
+            # point got the run the window adopted.
+            assert [len(batch) for batch in sessions[0].batches] == [
+                RT_MEMBERS,
+                RT_MEMBERS,
+                1,
+            ]
+            assert f"after {2 * RT_MEMBERS} evaluations" in (
+                win._status_label.text()
+            )
+            assert not pause.isVisible() and not finish.isVisible()
+            assert win._worker is None
+            assert win._last_run_mode == MODE_FULL
+            assert win._results is not None and win._results.rt is not None
+            values: dict[str, float] = win._param_panel.param_values()
+            for name in RT_VARIED:
+                assert bounds[name][0] <= values[name] <= bounds[name][1]
+        finally:
+            close_window(win)
+
+    def test_window_finish_now_works_while_the_job_is_paused(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        *Finish now* also answers a paused job: it resumes into the finish
+        instead of waiting for *Resume calibration*, ends at the boundary the
+        job is already at, and the pause control never offers a resume again.
+        """
+        sessions: list[FakeRunSession] = []
+        win, bounds = rt_calibration_window(
+            monkeypatch,
+            tmp_path,
+            input_data,
+            sessions,
+            tmp_path / "gate",
+            5,
+        )
+        try:
+            win._on_calibrate_clicked()
+            pause: QPushButton = win._pause_calibration_button
+            finish: QPushButton = win._finish_calibration_button
+            # Stop the job at the end of its first generation.
+            wait_until(lambda: bool(sessions) and bool(sessions[0].batches))
+            pause.click()
+            (tmp_path / "gate").touch()
+            wait_until(
+                lambda: pause.isEnabled() and pause.text() == "Resume calibration"
+            )
+            assert win._progress_bar.value() == 1
+            paused_worker: gui_rt_calibration.RtCalibrationWorker | None = (
+                win._rt_calibration_worker()
+            )
+            assert paused_worker is not None and paused_worker.is_paused()
+
+            finish.click()
+            assert "Finishing the calibration" in win._status_label.text()
+            assert "after the generation it is running now" in (
+                win._status_label.text()
+            )
+            assert not pause.isEnabled() and not finish.isEnabled()
+
+            wait_until(lambda: "Calibration finished" in win._status_label.text())
+            pump()
+            # The job stopped at the boundary it was already at: generation 1
+            # is the only generation it ran, and its best point got the run
+            # the window adopted.
+            assert [len(batch) for batch in sessions[0].batches] == [
+                RT_MEMBERS,
+                RT_MEMBERS,
+                1,
+            ]
+            assert f"after {2 * RT_MEMBERS} evaluations" in (
+                win._status_label.text()
+            )
+            # The paused job resumed into the finish, and the pause control
+            # stayed disabled through it rather than offering a resume.
+            assert pause.text() == "Resume calibration"
+            assert not pause.isEnabled() and not finish.isEnabled()
+            assert not pause.isVisible() and not finish.isVisible()
+            assert win._worker is None
+            assert win._last_run_mode == MODE_FULL
+            assert win._results is not None and win._results.rt is not None
+            values: dict[str, float] = win._param_panel.param_values()
+            for name in RT_VARIED:
+                assert bounds[name][0] <= values[name] <= bounds[name][1]
         finally:
             close_window(win)
 
@@ -7001,6 +8897,36 @@ class TestNetworkEditorDialog:
             assert dialog._warning_label.isHidden()
             assert dialog._apply_button.isEnabled()
             assert dialog._save_as_button.isEnabled()
+        finally:
+            dialog.deleteLater()
+            pump()
+
+    def test_charge_balance_checkbox_seeds_and_applies(
+        self, qapp: QApplication
+    ) -> None:
+        network: pt.ReactionNetwork = get_carbon_network()
+        off_network: pt.ReactionNetwork = pt.ReactionNetwork(
+            primary_aqueous=list(network.primary_aqueous),
+            mineral=list(network.mineral),
+            secondary=list(network.secondary),
+            mineral_kinetics=network.mineral_kinetics,
+            exchange_species=list(network.exchange_species),
+            charge_balance=False,
+        )
+        dialog: gui_network_editor.NetworkEditorDialog = (
+            self._make_dialog(off_network)
+        )
+        try:
+            assert not dialog._charge_balance_check.isChecked()
+            assert dialog._draft.charge_balance is False
+
+            dialog._charge_balance_check.setChecked(True)
+            assert dialog._draft.charge_balance is True
+            assert dialog._dirty
+
+            dialog._on_apply()
+            assert dialog.network is not None
+            assert dialog.network.charge_balance is True
         finally:
             dialog.deleteLater()
             pump()

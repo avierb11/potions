@@ -32,12 +32,17 @@ class ReactionNetwork:
         mineral: list[MineralSpecies],
         secondary: list[SecondarySpecies],
         mineral_kinetics: MineralKineticData,
+        charge_balance: bool = True,
         # exchange: list[ExchangeReaction],
     ) -> None:
         self.primary_aqueous: list[PrimaryAqueousSpecies] = primary_aqueous
         self.mineral: list[MineralSpecies] = mineral
         self.secondary: list[SecondarySpecies] = secondary
         self.mineral_kinetics: MineralKineticData = mineral_kinetics
+        # Whether the speciation solve imposes electroneutrality (the H+ row
+        # of the conservation matrix is the charge balance) rather than
+        # balancing total H+.
+        self.charge_balance: bool = charge_balance
         # self.exchange: list[ExchangeReaction] = exchange
 
         species_types: list[str] = ["primary"] * len(primary_aqueous) + [
@@ -135,10 +140,19 @@ class ReactionNetwork:
 
         rows = []
         for i, row in mass_stoich_df.iterrows():
-            if i == "H+":
+            if i == "H+" and self.charge_balance:
                 # Use charge balance for mass balance on 'H+'
                 new_row = self.charges.loc[mass_stoich_df.columns]
                 new_row.name = "Charge"
+                rows.append(new_row.to_frame().T)
+
+            elif i == "H+":
+                # Charge balance is disabled: the H+ row is an ordinary
+                # conserved total. It must keep its signed coefficients (a
+                # reaction can consume H+), unlike the other mass rows whose
+                # terms are stored as magnitudes.
+                new_row = row.copy()
+                new_row.name = "Tot_H+"
                 rows.append(new_row.to_frame().T)
 
             else:
@@ -167,7 +181,10 @@ class ReactionNetwork:
         )
 
         return EquilibriumParameters(
-            stoich=sec_stoich_df, log_eq_consts=sec_eq_vec, total=mass_stoich_df
+            stoich=sec_stoich_df,
+            log_eq_consts=sec_eq_vec,
+            total=mass_stoich_df,
+            charge_balance=self.charge_balance,
         )
 
     @property

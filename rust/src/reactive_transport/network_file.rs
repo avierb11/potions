@@ -117,7 +117,7 @@ pub struct FileMonodReaction {
 }
 
 #[pyclass(module = "potions.core")]
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NetworkFile {
     #[serde(default)]
     pub primary_species: BTreeMap<String, FilePrimaryAqueousSpecies>,
@@ -131,6 +131,39 @@ pub struct NetworkFile {
     pub tst_reactions: BTreeMap<String, FileTstReaction>,
     #[serde(default)]
     pub monod_reactions: BTreeMap<String, FileMonodReaction>,
+    /// Whether the speciation solve imposes electroneutrality. Omitted from
+    /// the canonical YAML when `true` (the default), so the bytes of a
+    /// charge-balanced network — and therefore its fingerprint — are
+    /// unchanged by this option's introduction.
+    #[serde(
+        default = "charge_balance_default",
+        skip_serializing_if = "charge_balance_is_default"
+    )]
+    pub charge_balance: bool,
+}
+
+/// The default of [`NetworkFile::charge_balance`]: charge balance is on.
+fn charge_balance_default() -> bool {
+    true
+}
+
+/// Skip the field in the canonical YAML when it carries the default value.
+fn charge_balance_is_default(value: &bool) -> bool {
+    *value
+}
+
+impl Default for NetworkFile {
+    fn default() -> Self {
+        Self {
+            primary_species: BTreeMap::new(),
+            secondary_species: BTreeMap::new(),
+            mineral_species: BTreeMap::new(),
+            exchange_reactions: BTreeMap::new(),
+            tst_reactions: BTreeMap::new(),
+            monod_reactions: BTreeMap::new(),
+            charge_balance: charge_balance_default(),
+        }
+    }
 }
 
 /// The species a stoichiometry may reference (the N1 / V3 set).
@@ -266,6 +299,7 @@ impl NetworkFile {
                     )
                 })
                 .collect(),
+            charge_balance: network.charge_balance,
         }
     }
 
@@ -352,7 +386,14 @@ impl NetworkFile {
             .collect();
 
         let kinetics = MineralKineticData::new(tst, monod);
-        ReactionNetwork::new(primary, mineral, secondary, kinetics, exchange)
+        ReactionNetwork::new(
+            primary,
+            mineral,
+            secondary,
+            kinetics,
+            exchange,
+            self.charge_balance,
+        )
     }
 
     /// The canonical YAML bytes: section order = field declaration
@@ -784,6 +825,7 @@ mod tests {
             secondary,
             MineralKineticData::new(tst, monod),
             exchange,
+            true,
         )
         .unwrap()
     }
@@ -965,6 +1007,53 @@ mod tests {
     }
 
     #[test]
+    fn test_charge_balance_omitted_when_default() {
+        // The default is charge balance, and the canonical bytes must not
+        // mention the field at all: the fingerprint of a charge-balanced
+        // network has to survive this option's introduction unchanged.
+        let file = east_river_file();
+        assert!(file.charge_balance);
+
+        let bytes = file.canonical_bytes();
+        let text = std::str::from_utf8(&bytes).expect("canonical YAML is UTF-8");
+        assert!(
+            !text.contains("charge_balance"),
+            "the default field must be omitted from the canonical YAML:\n{text}"
+        );
+
+        // A file without the field (every file written before it existed)
+        // loads with charge balance on.
+        let parsed = NetworkFile::from_bytes(&bytes).expect("round-trip parse");
+        assert!(parsed.charge_balance);
+        assert_eq!(parsed, file);
+    }
+
+    #[test]
+    fn test_charge_balance_disabled_round_trip() {
+        let network = east_river_network();
+        let mut file = NetworkFile::build_from_network(&network);
+        file.charge_balance = false;
+
+        let bytes = file.canonical_bytes();
+        let text = std::str::from_utf8(&bytes).expect("canonical YAML is UTF-8");
+        assert!(
+            text.contains("charge_balance: false"),
+            "a disabled flag must be recorded:\n{text}"
+        );
+
+        let parsed = NetworkFile::from_bytes(&bytes).expect("round-trip parse");
+        assert!(!parsed.charge_balance);
+        assert_eq!(parsed, file);
+
+        // The flag travels through the file into the rebuilt network and
+        // its speciation parameters: the H+ row is then a total-H balance.
+        let rebuilt = parsed.build_to_network().expect("file to network");
+        assert!(!rebuilt.charge_balance);
+        let equilibrium = rebuilt.equilibrium_parameters().expect("parameters");
+        assert!(!equilibrium.charge_balance());
+    }
+
+    #[test]
     fn test_n1_drops_unknown_keeps_xminus() {
         let primary = vec![PrimaryAqueousSpecies::new("A".into(), 1.0, 0.0, 1.0)];
         let mut stoich: HashMap<String, f64> = HashMap::new();
@@ -990,6 +1079,7 @@ mod tests {
             secondary,
             MineralKineticData::new(HashMap::new(), HashMap::new()),
             exchange,
+            true,
         )
         .unwrap();
 

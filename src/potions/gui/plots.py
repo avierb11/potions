@@ -1674,15 +1674,19 @@ def build_objective_table(
     unavailable: the streamflow column when no measured streamflow
     was provided to the model (the hydro objectives come back
     empty), and the species columns when the reactive transport
-    model reported none.
+    model reported none.  The mass-flux rows of ``rt_objectives``
+    (the rows named ``"<species> load"``) are left to
+    :func:`build_load_objective_table`, so this table only holds
+    concentration and streamflow columns.
 
     Args:
         hydro_objectives: The streamflow objective-function values;
             an empty Series when no measured streamflow was provided
             to the model.
         rt_objectives: The reactive transport objective-function
-            values, one row per measured species; None when the
-            reactive transport model reported none.
+            values, one row per measured species and per species
+            load; None when the reactive transport model reported
+            none.
 
     Returns:
         The table with the metric display labels as rows and the
@@ -1699,10 +1703,53 @@ def build_objective_table(
     if rt_objectives is not None and len(rt_objectives) > 0:
         for species in rt_objectives.index:
             name: str = str(species)
+            if name.endswith(" load"):
+                continue
             targets.append(name)
             columns[name] = rt_objectives.loc[species].reindex(METRIC_NAMES)
 
     if targets:
+        table: pd.DataFrame = pd.DataFrame(columns, index=METRIC_NAMES)
+    else:
+        table = pd.DataFrame(index=METRIC_NAMES)
+
+    return table.rename(index=METRIC_LABELS)
+
+
+def build_load_objective_table(rt_objectives: pd.DataFrame | None) -> pd.DataFrame:
+    """
+    Build the per-run load objective-function table.
+
+    The companion of :func:`build_objective_table` for the mass-flux
+    (load) objectives: the rows are again the metric display labels,
+    and the columns are the solutes whose load the reactive transport
+    model scored — the ``"<species> load"`` rows of `rt_objectives`,
+    relabeled to ``"<species> load"`` columns (for example "DOC
+    load").  A run with no measured streamflow reports no load rows,
+    and a hydrology-only run has no reactive-transport objectives at
+    all; either leaves the table empty.
+
+    Args:
+        rt_objectives: The reactive transport objective-function
+            values, one row per measured species and per species
+            load; None when the reactive transport model reported
+            none.
+
+    Returns:
+        The table with the metric display labels as rows and the
+        load target names as columns; an empty table carrying the
+        metric display labels when no load objectives were reported.
+    """
+    columns: dict[str, pd.Series] = {}
+
+    if rt_objectives is not None and len(rt_objectives) > 0:
+        for species in rt_objectives.index:
+            name: str = str(species)
+            if not name.endswith(" load"):
+                continue
+            columns[name] = rt_objectives.loc[species].reindex(METRIC_NAMES)
+
+    if columns:
         table: pd.DataFrame = pd.DataFrame(columns, index=METRIC_NAMES)
     else:
         table = pd.DataFrame(index=METRIC_NAMES)
