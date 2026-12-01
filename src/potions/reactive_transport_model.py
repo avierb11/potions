@@ -26,10 +26,10 @@ from .common_types import (
     ChemicalState,
     DerivedSpecies,
     ForcingData,
-    HydroModelResults,
-    RtModelResults,
     RtZoneConfiguration,
 )
+from .hydro_results import HydroModelResults
+from .rt_results import RtModelResults
 from .core import (
     EquilibriumParameters,
     HydrologicZone,

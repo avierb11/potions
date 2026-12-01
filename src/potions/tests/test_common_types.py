@@ -9,12 +9,16 @@ import potions as pt
 
 from ..common_types import (
     ForcingData,
-    HydroModelResults,
     HydroModelStep,
-    HydroZoneResults,
     LapseRateParameters,
-    RtModelResults,
     RtZoneConfiguration,
+)
+from ..hydro_results import (
+    HydroModelResults,
+    HydroZoneResults,
+)
+from ..rt_results import (
+    RtModelResults,
     RtZoneResults,
 )
 
@@ -488,14 +492,7 @@ def test_views_are_snapshots_not_write_through() -> None:
     assert (rt.simulation[f"{RT_SPECIES[0]}_{rt_zone}"] != 99.0).all()
 
 
-# ==== ModelResults.rt alias and package exports ==== #
-
-
-def test_model_results_rt_alias() -> None:
-    hydro = make_hydro_results(list(HYDRO_ZONES))
-    rt = rt_results(list(RT_ZONES))
-    results = pt.ModelResults(hydro, rt)
-    assert results.rt is results.reactive_transport is rt
+# ==== Package exports ==== #
 
 
 def test_package_exports_zone_result_types() -> None:

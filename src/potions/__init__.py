@@ -1,9 +1,12 @@
 __all__ = [
     # Sub-modules
     "common_types",
+    "hydro_results",
     "interfaces",
     "model",
+    "model_results",
     "objective_functions",
+    "rt_results",
     "reactive_transport",
     "utils",
     # Types and functions
@@ -102,13 +105,19 @@ from .common_types import (
     ObjectiveComponent,
     ObjectiveSpec,
     RtCalibrationData,
-    HydroModelResults,
-    HydroZoneResults,
-    RtModelResults,
-    RtZoneResults,
-    ModelResults,
     DerivedSpecies,
     ForcingData,
+)
+from .hydro_results import (
+    HydroModelResults,
+    HydroZoneResults,
+)
+from .model_results import (
+    ModelResults,
+)
+from .rt_results import (
+    RtModelResults,
+    RtZoneResults,
 )
 
 from .core import (

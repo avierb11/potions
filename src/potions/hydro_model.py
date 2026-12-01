@@ -15,7 +15,8 @@ from pandas import DataFrame, Index, Series, Timestamp
 import scipy.optimize as opt
 import emcee  # type: ignore
 
-from .common_types import ForcingData, HydroModelResults, HydroModelStep
+from .common_types import ForcingData, HydroModelStep
+from .hydro_results import HydroModelResults
 from .core import HydroForcing, HydrologicZone, HydroStep, ScalarRootFindingError
 from .model_components import Layer, is_bottom_zone
 from .objective_functions import DEFAULT_OBJECTIVE_FUNCTIONS

@@ -39,7 +39,8 @@ from typing import Any, Final
 import numpy as np
 from pandas import DataFrame, Series
 
-from .common_types import HydroModelResults, RtModelResults
+from .hydro_results import HydroModelResults
+from .rt_results import RtModelResults
 
 #: Base directory for run outputs (relative to the working directory).
 DEFAULT_RESULTS_DIR: Final[str] = "results"

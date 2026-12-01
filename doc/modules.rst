@@ -5,6 +5,7 @@ API Reference
    :maxdepth: 4
 
    model
+   model_results
    math_compiled
    common_types_compiled
    interfaces

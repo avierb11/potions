@@ -24,12 +24,14 @@ from .common_types import (
     ChemicalState,
     DerivedSpecies,
     ForcingData,
-    HydroModelResults,
-    RtModelResults,
-    ModelResults,
     RtZoneConfiguration,
     BatchResults,
 )
+from .hydro_results import HydroModelResults
+from .model_results import (
+    ModelResults,
+)
+from .rt_results import RtModelResults
 
 from .core import (
     # Hydrology

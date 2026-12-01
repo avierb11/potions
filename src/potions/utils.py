@@ -13,7 +13,8 @@ from potions.core import (
 )
 
 
-from .common_types import ForcingData, HydroModelResults
+from .common_types import ForcingData
+from .hydro_results import HydroModelResults
 
 # ==== Types ==== #
 

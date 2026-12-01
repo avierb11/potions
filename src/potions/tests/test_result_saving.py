@@ -18,7 +18,7 @@ from pandas import DataFrame, Series
 from pathlib import Path
 
 from ..common_models import HbvModel
-from ..common_types import ForcingData, RtModelResults
+from ..common_types import ForcingData
 from ..hydro_model import HydrologicalModel
 from ..result_saving import (
     DEFAULT_RESULTS_DIR,
@@ -28,6 +28,7 @@ from ..result_saving import (
     save_model_run,
     save_rt_run,
 )
+from ..rt_results import RtModelResults
 
 NUM_STEPS = 30
 

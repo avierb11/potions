@@ -16,10 +16,12 @@ from .common_types import (
     CalibrationResults,
     EnsembleResults,
     ChemicalState,
-    ModelResults,
     ObjectiveSpec,
     RtCalibrationData,
     RtZoneConfiguration,
+)
+from .model_results import (
+    ModelResults,
 )
 from .core import SubsurfaceZone, SubsurfaceZoneB
 from .line_search import (

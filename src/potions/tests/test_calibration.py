@@ -29,10 +29,10 @@ from ..common_models import HbvModel
 from ..common_types import (
     CalibrationResults,
     ForcingData,
-    ModelResults,
     RtCalibrationData,
     RtZoneConfiguration,
 )
+from ..model_results import ModelResults
 from ..objective_functions import DEFAULT_RT_OBJECTIVE_SPEC
 from ..reactive_transport.common_networks import get_simple_carbon_network
 

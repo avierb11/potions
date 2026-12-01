@@ -25,7 +25,6 @@ from ..common_types import (
     ChemicalState,
     DerivedSpecies,
     ForcingData,
-    ModelResults,
 )
 from ..core import (
     MineralParameters,
@@ -34,6 +33,7 @@ from ..core import (
     RtZone,
     ZoneDimensions,
 )
+from ..model_results import ModelResults
 from ..objective_functions import DEFAULT_OBJECTIVE_FUNCTIONS
 from ..reactive_transport.common_networks import get_carbon_network
 from ..utils import ModelInputError

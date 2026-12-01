@@ -243,6 +243,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   than the screen. Session state is unchanged: the same
   `gui_state.json` (format version 8) restores the parameters, mode,
   toggles, geometry, and splitter sizes.
+- **`ModelResults` moves from `potions.common_types` to the new
+  `potions.model_results` module** (not breaking): the hydrology +
+  reactive-transport run pairing now has a dedicated home for its own
+  functionality.  The package export `potions.ModelResults` is unchanged,
+  and `potions.common_types.ModelResults` remains as a backward-compatibility
+  re-export.
+- **Hydrology and reactive-transport result types move out of
+  `potions.common_types`** (not breaking): `HydroModelResults`,
+  `HydroZoneResults`, and the hydrology frame-layout constants
+  (`HYDRO_QUANTITY_PREFIXES`, `STREAMFLOW_SIM_COLUMN`,
+  `MEAS_STREAMFLOW_COLUMN`, `PROP_Q_PREFIX`) now live in the new
+  `potions.hydro_results` module, and `RtModelResults` and
+  `RtZoneResults` in the new `potions.rt_results` module, so each
+  results family can grow without reopening `common_types`.  The
+  package exports `potions.HydroModelResults` and friends are
+  unchanged, and every name remains importable from
+  `potions.common_types` as a backward-compatibility re-export —
+  including for unpickling `results.pkl` files written before the
+  move, which record the old `potions.common_types` class paths.
 
 ### Fixed
 
