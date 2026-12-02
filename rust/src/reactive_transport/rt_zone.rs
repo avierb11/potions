@@ -686,6 +686,10 @@ impl RtZone {
     /// since only the aqueous species are mobile. When the zone has no
     /// outgoing water (`q_internal + q_external <= 1e-6`), both masses are
     /// the `ZERO_CONC` sentinel instead.
+    ///
+    /// The returned masses are in the *donor's own-area* units: no zone-area
+    /// factor is applied here. The receiver applies it, through the
+    /// `s_d / s_r` entries of the coupling matrices `run_zone_steps` is given.
     fn outgoing_mass_rust(
         &self,
         c_after_eq: &Array1<molar>,
@@ -1551,6 +1555,14 @@ fn make_rt_step<'py>(py: Python<'py>, r: &StepResultAll) -> RtStep {
 /// mass_in      = lat_mass.T @ lat_mat[i]  +  vert_mass.T @ vert_mat[i]
 /// conc_in      = mass_in / (q_in + forc_flux)   if > 1e-6 else 0
 /// ```
+///
+/// `lat_mat` and `vert_mat` are mass coupling *weights*, not adjacency maps:
+/// entry `[i, k]` must be the donor/receiver area ratio `s_d / s_r` for the edge
+/// `k -> i` (zero where the zones are unconnected), the same factor the Python
+/// run loop uses to build `HydroStep.q_in`. `lat_mass` / `vert_mass` rows are
+/// moles in the donor's own area, so an unweighted 0/1 adjacency would scale the
+/// water denominator without scaling the moles and discard `1 - s_r / s_d` of the
+/// donor's solute at every unequal-area edge.
 ///
 /// Surface zones skip the coupling (their precipitation `_conc_in` is already set).
 /// On success, returns one [`RtStep`] per zone in the same order as the input
