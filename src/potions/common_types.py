@@ -471,8 +471,10 @@ class RtZoneResults:
     ``species`` is a relabeled snapshot of the zone's
     ``{species}_{zone}`` columns — one column per network species,
     including mineral and exchange species. ``mineral_rates`` is a
-    relabeled snapshot of the zone's ``{mineral}_rate_{zone}``
-    columns, or None when the zone performs no mineral reactions. This
+    relabeled snapshot of the zone's ``{mineral}_rate_{zone}`` columns
+    (mol per m² of the zone's area per day: the per-liter zone rate
+    times the zone's water storage), or None when the zone performs no
+    mineral reactions. This
     project pins pandas >= 3, in which Copy-on-Write is unconditional:
     a write made through either frame never reaches the parent
     `RtModelResults.simulation` frame, and a later change to that
@@ -509,9 +511,11 @@ class RtModelResults:
     Attributes:
         simulation (DataFrame): A DataFrame with the time series of each
             zone's species concentrations, the mineral reaction rates of
-            every zone in which reactions run (``{mineral}_rate_{zone}``),
-            and the simulated river concentrations of every network species
-            and declared derived measurement (``{name}_riv``).
+            every zone in which reactions run (``{mineral}_rate_{zone}``,
+            in mol per m² of that zone's area per day — the per-liter
+            zone rate times the zone's water storage), and the simulated
+            river concentrations of every network species and declared
+            derived measurement (``{name}_riv``).
         objective_functions (Optional[DataFrame]): One row per measured
             species and one column per objective function; None when the
             run was not scored against measured river concentrations.
@@ -569,8 +573,8 @@ class RtModelResults:
         ]
 
     def _zone_rate_columns(self, zone: str) -> list[str]:
-        """The zone's mineral-rate columns: `*_rate_{zone}`, in frame
-        order.
+        """The zone's mineral-rate columns: `*_rate_{zone}` (mol per m²
+        of the zone's area per day), in frame order.
         """
         rate_suffix = f"_rate_{zone}"
         return [c for c in self.simulation.columns if c.endswith(rate_suffix)]
@@ -590,7 +594,8 @@ class RtModelResults:
     @property
     def mineral_rates(self) -> DataFrame:
         """All mineral reaction rates: the `*_rate_*` columns, in frame
-        order (one per mineral reacting in each reactive zone).
+        order (one per mineral reacting in each reactive zone), in mol
+        per m² of the respective zone's area per day.
         """
         columns = [c for c in self.simulation.columns if "_rate_" in c]
         return self.simulation[columns]
@@ -634,8 +639,9 @@ class RtModelResults:
             An `RtZoneResults` whose `species` frame holds the zone's
             `{species}_{name}` columns relabeled to species names, and
             whose `mineral_rates` frame holds the zone's
-            `{mineral}_rate_{name}` columns relabeled to mineral names
-            (None when the zone performs no mineral reactions).
+            `{mineral}_rate_{name}` columns (mol per m² of the zone's
+            area per day) relabeled to mineral names (None when the zone
+            performs no mineral reactions).
 
         Raises:
             ValueError:

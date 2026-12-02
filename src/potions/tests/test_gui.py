@@ -3564,7 +3564,7 @@ class TestRateFigure:
         assert len(fig.axes) == 1
         ax: Axes = fig.axes[0]
         assert ax.get_title() == f"Reaction rates ({self.MINERAL})"
-        assert ax.get_ylabel() == "Reaction rate (mol/L/day)"
+        assert ax.get_ylabel() == "Reaction rate (mol/m²/day)"
 
     def test_one_line_per_reacting_zone(
         self, input_data: gui_data.GuiInputData

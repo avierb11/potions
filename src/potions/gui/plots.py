@@ -44,10 +44,10 @@ hydrology-only run mode shows the first three):
    selected species in every selected zone: the color encodes the
    zone and the linestyle encodes the species.
 
-8. *Reaction rates* — the simulated reaction rate (mol/L/day) of the
-   single mineral the panel selects, in every zone that carries the
-   mineral's rate columns (the model emits those only for zones in
-   which the mineral's reactions run).
+8. *Reaction rates* — the simulated reaction rate (mol per m² of the
+   zone's area per day) of the single mineral the panel selects, in
+   every zone that carries the mineral's rate columns (the model emits
+   those only for zones in which the mineral's reactions run).
 
 9. *Reactions* — the active network's balanced equations, as a text
    page: the secondary speciation equilibria, the ion exchange
@@ -1557,8 +1557,9 @@ def make_rate_figure(
     """
     Build the reaction-rate figure for a single mineral.
 
-    The mineral's reaction rate (mol/L/day) is drawn as a
-    zone-colored line for every zone that carries one of the
+    The mineral's reaction rate (mol per m² of the zone's area per day)
+    is drawn as a zone-colored line for every zone that carries one of
+    the
     mineral's rate columns: the model emits a
     ``{mineral}_rate_{zone}`` column only for zones in which
     reactions run, so zones without the column are omitted from both
@@ -1637,7 +1638,7 @@ def make_rate_figure(
         )
 
     ax.set_title(f"Reaction rates ({mineral})")
-    ax.set_ylabel("Reaction rate (mol/L/day)")
+    ax.set_ylabel("Reaction rate (mol/m²/day)")
     ax.set_xlim(
         day_number(window[0]),
         day_number(rt_plot.index.max()),
