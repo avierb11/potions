@@ -212,6 +212,27 @@ def test_uniform_tracer_survives_vertical_aggregation() -> None:
     assert_uniform(sim, AGG_ZONES)
 
 
+def test_uniform_tracer_is_conserved_at_the_catchment_proportion_split() -> None:
+    """Mass balance at the split the GUI actually calibrates: 0.6 / 0.4.
+
+    `proportion.1` is a calibratable hydro parameter (`hydro_from_array` reads
+    the zone area fractions from the parameter array's size parameters,
+    `hydro_model.py:1587-1605`), bounds `(0.25, 0.95)`, so a GUI run's area
+    split is a fitted quantity, not a constant: at the midpoint bound it is
+    0.6, giving hillslope -> riparian edges the weight 1.5.  With the 0/1
+    adjacency the riparian zones received `1 / 1.5` of the moles their water
+    inflow carried, which is the shift that moves the riparian and river
+    chemistry pinned by `test_gui.py::TestEndToEnd::test_midpoint_run`.  This
+    is the mass-balance proof for that geometry: the tracer crosses the edge at
+    the same area factor as the water, so nothing is diluted or created.
+    """
+    model: LateralThreeLayerModel = lateral_model([0.6, 0.4])
+    assert model.lat_mat_scaled[5, 4] == pytest.approx(1.5)  # ground_hs -> ground_rp
+    assert model.lat_mat[5, 4] == pytest.approx(1.0)
+    sim, _hydro = run_tracer(model, LATERAL_ZONES)
+    assert_uniform(sim, LATERAL_ZONES)
+
+
 def test_uniform_areas_are_unchanged() -> None:
     """Equal areas make the scaled matrices equal the adjacency.
 

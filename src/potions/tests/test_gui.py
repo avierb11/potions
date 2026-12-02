@@ -296,33 +296,53 @@ def midpoint_vector(input_data: gui_data.GuiInputData) -> np.ndarray:
 # it (localization and proof: ledger, task 11).  Pinned here at
 # full precision; the run is deterministic, so test_midpoint_run
 # compares against these values at rel=1e-9.
+#
+# Re-recorded again for the area-weighted solute coupling fix.  The
+# values above encoded the defect: the reactive-transport driver
+# crossed zone edges with the 0/1 adjacency matrices while the water
+# crossed them with the area-weighted matrices (`s_d / s_r`), so a
+# riparian zone received 1/1.5 of the moles its water inflow carried
+# at this catchment's calibrated 0.6 / 0.4 hillslope-riparian split
+# (`proportion.1` is a fitted hydro parameter, so the GUI run's area
+# split is 0.6 / 0.4 at the midpoint bound, not 1/6 each).  Only the
+# riparian and river rows move: the GUI geometry's single non-zero
+# lateral edge is `ground_hs -> ground_rp`, and the river takes its
+# concentration from `ground_rp`.  Per-column SHA-256 localization
+# (ledger: gui_probe_base.txt / gui_probe_head.txt) confirms every
+# other reactive column, and the whole hydrology simulation, is
+# bit-identical; the donor mean is untouched (DOC_ground_hs
+# 2.530185e-3 in both), and DOC_ground_rp/DOC_riv rise 1.14x, the
+# expected mix of an unweighted vertical inflow with a now 1.5x-
+# weighted lateral one.  Mass balance for this exact split is proven
+# independently by tests/test_rt_mass_conservation.py
+# (test_uniform_tracer_is_conserved_at_the_catchment_proportion_split).
 RECORDED_RT_OBJECTIVES: dict[str, dict[str, float]] = {
     "DOC": {
-        "kge": -39.46019316723981,
-        "log_kge": -22.956510700231803,
-        "nse": -4490.633365881205,
-        "log_nse": -4327.648745610105,
-        "bias": 37.58628058112267,
-        "spearman_rho": 0.10428413876788405,
-        "r_squared": 0.0022336319882841804
+        "kge": -45.855674234682176,
+        "log_kge": -27.27503221889796,
+        "nse": -5926.761916103405,
+        "log_nse": -5678.864092578042,
+        "bias": 43.08933605166873,
+        "spearman_rho": 0.1139512008014295,
+        "r_squared": 0.002704531594436033
     },
     "DIC": {
-        "kge": -4.855306341392926,
-        "log_kge": -4.160813100690826,
-        "nse": -297.7006248035903,
-        "log_nse": -281.20760980171184,
-        "bias": 2.505904979193234,
-        "spearman_rho": 0.030765726114249017,
-        "r_squared": 0.00153195304613059
+        "kge": -6.38232460048649,
+        "log_kge": -5.478022190157677,
+        "nse": -449.92600005184386,
+        "log_nse": -420.01656001327734,
+        "bias": 3.0861356209247566,
+        "spearman_rho": 0.03625358053899998,
+        "r_squared": 0.0012539303226149622
     },
     "Ca++": {
-        "kge": -4.347626716551775,
-        "log_kge": -3.8330726417149155,
-        "nse": -149.55663151179246,
-        "log_nse": -144.9943038130825,
-        "bias": 2.1113714014208607,
-        "spearman_rho": 0.0680251942572137,
-        "r_squared": 0.0014945029868255186
+        "kge": -5.3322330640274735,
+        "log_kge": -4.692218058276584,
+        "nse": -212.56880107311594,
+        "log_nse": -205.04126831139064,
+        "bias": 2.5375855714968516,
+        "spearman_rho": 0.07528287768190253,
+        "r_squared": 0.0018606193719919739
     },
 }
 
@@ -331,34 +351,37 @@ RECORDED_RT_OBJECTIVES: dict[str, dict[str, float]] = {
 # date the on-disk baseline fixture (which holds concentration rows
 # only): test_midpoint_run pins them at rel=1e-9 against this dict,
 # and the concentration rows keep their second check against the
-# fixture.
+# fixture.  Re-recorded for the area-weighted solute coupling fix,
+# for the reason given above RECORDED_RT_OBJECTIVES; the rank-order
+# metrics (`spearman_rho`) are unchanged, since the riparian and
+# river series moved by a smooth factor rather than reshuffling.
 RECORDED_LOAD_OBJECTIVES: dict[str, dict[str, float]] = {
     "DOC load": {
-        "kge": -0.3149418576973011,
-        "log_kge": -0.232967186224613,
-        "nse": -0.05766600031759772,
-        "log_nse": -0.0579209461941268,
-        "bias": -0.3382276155240608,
+        "kge": -0.26855852680952874,
+        "log_kge": -0.2108655860088111,
+        "nse": -0.054289193764621047,
+        "log_nse": -0.05475838155169854,
+        "bias": -0.24149364037513044,
         "spearman_rho": 0.14126084138727255,
-        "r_squared": 0.0010363705209551553
+        "r_squared": 0.000982679003999578
     },
     "Ca++ load": {
-        "kge": -0.6382401460814329,
-        "log_kge": -0.36097303577960815,
-        "nse": -0.5597197773838338,
-        "log_nse": -0.5840136569617003,
-        "bias": -0.9096125466805696,
+        "kge": -0.6275576347528626,
+        "log_kge": -0.3558711491381341,
+        "nse": -0.5454165385996139,
+        "log_nse": -0.5687885690315051,
+        "bias": -0.8973675561353249,
         "spearman_rho": -0.017171064763052114,
-        "r_squared": 0.0002664235879808656
+        "r_squared": 0.0002420711773517262
     },
     "DIC load": {
-        "kge": -0.6536116384918127,
-        "log_kge": -0.3755655116685943,
-        "nse": -0.426291831024568,
-        "log_nse": -0.459322085215526,
-        "bias": -0.8969459040883242,
+        "kge": -0.643224257758966,
+        "log_kge": -0.3720404591627071,
+        "nse": -0.4110233284567093,
+        "log_nse": -0.44207902605719274,
+        "bias": -0.8796979254803947,
         "spearman_rho": -0.004802840404026094,
-        "r_squared": 1.9414593482304334e-05
+        "r_squared": 3.050208830759815e-07
     },
 }
 
@@ -373,6 +396,16 @@ def load_baseline() -> Any:
     untyped JSON, so the parsed value comes back as `Any`; each use
     below reads a known key and compares it with a float, so the
     looseness stays at this one boundary.
+
+    It was re-recorded a second time for the area-weighted solute
+    coupling fix, together with `RECORDED_RT_OBJECTIVES`: the old
+    fixture values encoded the unweighted (0/1 adjacency) solute
+    transfer, and the DOC KGE moved further than the fixture's
+    deliberately loose band can absorb.  With both pins on the
+    corrected values this fixture guards the file and the run's
+    stability; the physical guard that the coupling is area-consistent
+    lives in tests/test_rt_mass_conservation.py, which is
+    parameter-free.
     """
     path: Path = Path(__file__).parent / "baseline_midpoint.json"
     return json.loads(path.read_text())

@@ -1,32 +1,33 @@
 {
   "hydro_sim_sha256": "20618adfff7dd9ec819b6126f606ab61dcca933b0de6d0954aeacf87e91da048",
+  "note": "Concentration-row objectives of the default GUI midpoint run, re-recorded for the area-weighted solute coupling fix: the reactive-transport driver now crosses zone edges with the area-weighted matrices (s_d / s_r) instead of the 0/1 adjacency, which is what a conservative tracer requires at this catchment's calibrated 0.6 / 0.4 hillslope-riparian split.  Only the riparian-fed rows move (the GUI geometry's single non-zero lateral edge is ground_hs -> ground_rp, and the river takes its concentration from ground_rp); hydro_sim_sha256 is unchanged, proving the hydrology is untouched.  Proof and localization: tests/test_rt_mass_conservation.py plus the ledger files gui_probe_base.txt / gui_probe_head.txt.",
   "rt_objectives": {
     "Ca++": {
-      "bias": 2.1113714014208607,
-      "kge": -4.347626716551775,
-      "log_kge": -3.8330726417149155,
-      "log_nse": -144.9943038130825,
-      "nse": -149.55663151179246,
-      "r_squared": 0.0014945029868255186,
-      "spearman_rho": 0.0680251942572137
+      "bias": 2.5375855714968516,
+      "kge": -5.3322330640274735,
+      "log_kge": -4.692218058276584,
+      "log_nse": -205.04126831139064,
+      "nse": -212.56880107311594,
+      "r_squared": 0.0018606193719919739,
+      "spearman_rho": 0.07528287768190253
     },
     "DIC": {
-      "bias": 2.505904979193234,
-      "kge": -4.855306341392926,
-      "log_kge": -4.160813100690826,
-      "log_nse": -281.20760980171184,
-      "nse": -297.7006248035903,
-      "r_squared": 0.00153195304613059,
-      "spearman_rho": 0.030765726114249017
+      "bias": 3.0861356209247566,
+      "kge": -6.38232460048649,
+      "log_kge": -5.478022190157677,
+      "log_nse": -420.01656001327734,
+      "nse": -449.92600005184386,
+      "r_squared": 0.0012539303226149622,
+      "spearman_rho": 0.03625358053899998
     },
     "DOC": {
-      "bias": 37.58628058112267,
-      "kge": -39.46019316723981,
-      "log_kge": -22.956510700231803,
-      "log_nse": -4327.648745610105,
-      "nse": -4490.633365881205,
-      "r_squared": 0.0022336319882841804,
-      "spearman_rho": 0.10428413876788405
+      "bias": 43.08933605166873,
+      "kge": -45.855674234682176,
+      "log_kge": -27.27503221889796,
+      "log_nse": -5678.864092578042,
+      "nse": -5926.761916103405,
+      "r_squared": 0.002704531594436033,
+      "spearman_rho": 0.1139512008014295
     }
   }
 }
