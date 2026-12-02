@@ -19,6 +19,7 @@ such a measurement on the model must:
 import numpy as np
 import pandas as pd
 import pytest
+from numpy.typing import NDArray
 
 from ..common_models import ThreeLayerModel
 from ..common_types import (
@@ -324,3 +325,64 @@ def test_hydro_views_of_a_real_run(results: ModelResults) -> None:
         hydro.simulation["s_surface"].to_numpy(),
     )
     assert hydro.to_dataframe() is hydro.simulation
+
+
+def test_rate_columns_are_per_zone_area(
+    results: ModelResults,
+    model: ThreeLayerModel,
+    network: ReactionNetwork,
+    dates: pd.DatetimeIndex,
+) -> None:
+    """`{mineral}_rate_{zone}` is the per-liter rate times the zone's
+    water storage of the same row: mol per m² of the zone's own area per
+    day (1 mm × 1 m² = 1 L), not mol per liter per day.
+
+    The per-liter side is reproduced by calling the zone's own
+    `reaction_rate` on the stored end-of-step state and the exact forcing
+    of the row. `RtZone.step` computes `mineral_rates` from the same
+    post-speciation vector it returns as its `state`, and `reaction_rate`
+    is the public wrapper around that identical internal call, so the
+    product of that rate with the row's storage is the exact quantity the
+    column must hold — the test pins the conversion factor (the storage),
+    not a re-derivation of the rate formula.
+    """
+    rt_sim = results.reactive_transport.simulation
+    hydro_sim = results.hydro.simulation
+
+    rt_forcing = model.construct_rt_forcing_matrix(
+        forc=results.hydro.forcing,
+        hydro_sim_df=hydro_sim,
+        precip_conc=make_precip_conc(network, len(dates)),
+        model_rt_params=model.rt_zones,
+    )
+
+    for zone_name in ("surface", "ground"):
+        zone_index = list(model.rt_zones).index(zone_name)
+        zone = model.rt_zones[zone_name]
+        storage: NDArray[np.float64] = hydro_sim[f"s_{zone_name}"].to_numpy()
+        # The identity only discriminates when the storage is not ~1 mm
+        # (a per-liter value would coincidentally equal the area value).
+        assert storage.max() > 1.5
+
+        for j in range(len(dates)):
+            end_state: NDArray[np.float64] = np.array(
+                [
+                    rt_sim[f"{spec}_{zone_name}"].iloc[j]
+                    for spec in network.species_order
+                ]
+            )
+            forcing_j = rt_forcing[zone_index, j]
+            # The stored `{spec}_{zone}` vector is the exact
+            # `c_after_eq` `step` fed to `reaction_rate_rust`; passing it
+            # straight in (no `get_tot_moles` — that helper expects a
+            # mol/L input and would rescale by the water volume again)
+            # reproduces the per-liter rate.
+            per_liter: NDArray[np.float64] = zone.reaction_rate(
+                end_state, forcing_j, minerals_only=True
+            )
+            for m, mineral in enumerate(network.mineral):
+                expected = per_liter[m] * storage[j]
+                assert (
+                    rt_sim[f"{mineral.name}_rate_{zone_name}"].iloc[j]
+                    == pytest.approx(expected, rel=1e-9, abs=1e-12)
+                )

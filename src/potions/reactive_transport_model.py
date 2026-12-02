@@ -1304,9 +1304,12 @@ class ReactiveTransportModel(HydrologicalModel):
             An `RtModelResults` whose `simulation` DataFrame carries, per
             time step, each zone's species concentrations
             (`{species}_{zone}`), the mineral reaction rates of every zone
-            in which reactions run (`{mineral}_rate_{zone}`), and the
-            simulated river concentrations of every network species and
-            declared derived measurement (`{name}_riv`);
+            in which reactions run (`{mineral}_rate_{zone}`) in mol per m²
+            of that zone's area per day — the per-liter rate the zone
+            solver computes, multiplied by the zone's water storage (mm)
+            of the same row under the unit convention 1 mm × 1 m² = 1 L —
+            and the simulated river concentrations of every network species
+            and declared derived measurement (`{name}_riv`);
             `objective_functions` is a DataFrame of metric values per
             measured species, or None when no measured river concentrations
             were provided.
@@ -1526,11 +1529,20 @@ class ReactiveTransportModel(HydrologicalModel):
             # for the other zones the solver returns zero rates, so no
             # `{mineral}_rate_{zone}` columns are emitted for them.
             if self.rt_zones[zone_name].do_reactions:
+                # The solver reports the rate per liter of the zone's
+                # water; the column reports it per unit area of the
+                # zone's own footprint instead. 1 mm of depth over 1 m²
+                # is 1 L, and the row's storage is the exact volume the
+                # rate's concentrations were divided by, so the same-row
+                # product converts exactly.
+                storage: NDArray[np.float64] = hydro_sim_df[f"s_{zone_name}"].to_numpy()
                 for species_id, species_name in enumerate(mineral_names):
                     conc = np.empty(num_steps, dtype=np.float64)
                     for i in range(final_completed):
                         single_step = steps[i][zone_id]
-                        conc[i] = single_step.mineral_rates[species_id]
+                        conc[i] = (
+                            single_step.mineral_rates[species_id] * storage[i]
+                        )
 
                     col_name = f"{species_name}_rate_{zone_name}"
                     data_cols[col_name] = conc
