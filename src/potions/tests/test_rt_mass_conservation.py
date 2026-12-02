@@ -1,0 +1,231 @@
+"""Tests for area-weighted solute transfer between zones.
+
+A conservative tracer injected at concentration `C0` into every zone (and into
+precipitation) must remain at `C0` in every zone and in the river, whatever the
+area split between zones: the moles crossing an edge have to be weighted by the
+same donor/receiver area factor (`s_d / s_r`) that weights the water crossing
+it.  These tests pin the reactive-transport driver to `lat_mat_scaled` /
+`vert_mat_scaled` rather than the 0/1 adjacency matrices.
+
+The invariant is parameter-free: it holds for any hydraulic parameters, so a
+failure here is a transport bug, not a calibration artefact.
+"""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from ..common_models import LateralThreeLayerModel
+from ..common_types import ChemicalState, ForcingData
+from ..core import (
+    MineralParameters,
+    ReactionNetwork,
+    RtParameters,
+    RtZone,
+    SubsurfaceZoneB,
+    SurfaceZone,
+    ZoneDimensions,
+)
+from ..hydro_model import SIM_Q_NAME
+from ..model import Model
+from ..reactive_transport.common_networks import get_chloride_network
+
+TRACER: str = "Cl-"
+TRACER_CONC: float = 1e-3
+NUM_STEPS: int = 240
+
+# `LateralThreeLayerModel`: two columns (hillslope -> riparian zone) in each of
+# a snow, surface and ground layer.  The lateral edges carry `s_d / s_r`, which
+# is 9.0 for `scales=[0.9, 0.1]`.
+LATERAL_ZONES: tuple[str, ...] = (
+    "snow_hs",
+    "snow_rp",
+    "surface_hs",
+    "surface_rp",
+    "ground_hs",
+    "ground_rp",
+)
+
+# Two surface columns aggregating into one bottom zone: the *vertical* edges
+# carry the donor/receiver ratios (0.7 and 0.3), so this pins the vertical half
+# of the coupling.
+AGG_ZONES: tuple[str, ...] = ("a", "b", "g")
+
+
+class AggregatingTracerModel(Model):
+    """Two surface columns draining into a single ground zone."""
+
+    structure = [
+        [SurfaceZone(name="a"), SurfaceZone(name="b")],
+        [SubsurfaceZoneB(name="g")],
+    ]
+
+
+def tracer_zones(
+    network: ReactionNetwork, names: tuple[str, ...]
+) -> dict[str, RtZone]:
+    """Non-reactive zones, so the coupling is the only process moving solute.
+
+    `ZoneDimensions(20000.0, 10.0)` rather than the smaller values used in
+    single-column tests: the lateral model's storages must be large enough to
+    hold the run's fluxes, otherwise the run raises `WaterVolumeError` before
+    any solute is transported.
+    """
+    mineral_params = MineralParameters(
+        np.array([0.1]), np.array([2.0]), np.array([1.5]), np.array([10.0])
+    )
+    dimensions = ZoneDimensions(20000.0, 10.0)
+    return {
+        name: RtZone(
+            network,
+            RtParameters(dimensions, mineral_params),
+            do_reactions=False,
+            do_speciation=False,
+            name=name,
+        )
+        for name in names
+    }
+
+
+def lateral_model(scales: list[float]) -> LateralThreeLayerModel:
+    network = get_chloride_network()
+    return LateralThreeLayerModel(
+        scales=scales, network=network, rt_zones=tracer_zones(network, LATERAL_ZONES)
+    )
+
+
+def aggregating_model(scales: list[float]) -> AggregatingTracerModel:
+    network = get_chloride_network()
+    return AggregatingTracerModel(
+        scales=scales, network=network, rt_zones=tracer_zones(network, AGG_ZONES)
+    )
+
+
+def make_forcing(steps: int) -> ForcingData:
+    dates = pd.date_range("2020-01-01", periods=steps, freq="D")
+    return ForcingData(
+        precip=pd.Series(np.linspace(0.1, 2.0, steps), index=dates),
+        temp=pd.Series(np.full(steps, 5.0), index=dates),
+        pet=pd.Series(np.full(steps, 0.5), index=dates),
+    )
+
+
+def run_tracer(
+    model: Model, names: tuple[str, ...], steps: int = NUM_STEPS
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run a uniform conservative tracer through `model` end to end.
+
+    Every zone, and the precipitation that feeds them, starts at `TRACER_CONC`.
+    A mass-conserving coupling leaves every zone at that concentration.
+    """
+    network = get_chloride_network()
+    init_conc = {name: ChemicalState(primary={TRACER: TRACER_CONC}) for name in names}
+    # `precip_conc` is (num_surface_zones, num_steps, num_species); precipitation
+    # only enters surface zones, so this seeds the tracer at the top of the
+    # vertical chain as well.
+    precip_conc = np.full(
+        (len(model.surface_zone_ids), steps, network.num_species),
+        TRACER_CONC,
+        dtype=np.float64,
+    )
+    results = model.run_both_models(
+        make_forcing(steps), precip_conc, init_conc, save_results=False
+    )
+    return results.rt.simulation, results.hydro.simulation
+
+
+def assert_uniform(sim: pd.DataFrame, names: tuple[str, ...]) -> None:
+    for name in names:
+        conc = sim[f"{TRACER}_{name}"].to_numpy()
+        np.testing.assert_allclose(conc, TRACER_CONC, rtol=1e-6, atol=1e-12)
+    river = sim[f"{TRACER}_riv"].to_numpy()
+    np.testing.assert_allclose(river, TRACER_CONC, rtol=1e-6, atol=1e-12)
+
+
+@pytest.mark.slow
+def test_uniform_tracer_stays_uniform_with_unequal_areas() -> None:
+    """A hillslope 9x the area of its riparian zone must not dilute it.
+
+    With the 0/1 adjacency the driver moves `q * C` moles per edge instead of
+    `q * C * s_d / s_r`, so each unequal-area edge loses `1 - s_r / s_d` of the
+    donor's moles and the receiver is diluted.  With the area-weighted matrices
+    every zone stays at the injected concentration.
+    """
+    sim, _hydro = run_tracer(lateral_model([0.9, 0.1]), LATERAL_ZONES)
+    assert_uniform(sim, LATERAL_ZONES)
+
+
+@pytest.mark.slow
+def test_river_load_matches_the_area_weighted_discharge() -> None:
+    """The molar load leaving the catchment is `streamflow_sim x C0`.
+
+    The river concentration must be the flow-weighted mean of the river zones,
+    built with the same `s_r` weights that build `streamflow_sim`
+    (`hydro_model.py` sums `q_lat_<river zone> x s_r`), so a conserved tracer
+    leaves at exactly the discharge-weighted injected concentration.
+    """
+    scales: list[float] = [0.9, 0.1]
+    model = lateral_model(scales)
+    sim, hydro = run_tracer(model, LATERAL_ZONES)
+
+    river_ids: list[int] = model.get_river_zone_ids()
+    river_names: list[str] = [model.zone_names[i] for i in river_ids]
+
+    q_sim: np.ndarray = hydro[SIM_Q_NAME].to_numpy()
+    flowing: np.ndarray = q_sim > 1e-12  # dry steps carry no solute load
+    load: np.ndarray = np.zeros_like(q_sim)
+    for name, zone_id in zip(river_names, river_ids):
+        load += (
+            hydro[f"q_lat_{name}"].to_numpy()
+            * float(model.zone_scales[zone_id])
+            * sim[f"{TRACER}_{name}"].to_numpy()
+        )
+    expected_riv: np.ndarray = np.divide(
+        load,
+        q_sim,
+        out=np.full_like(q_sim, TRACER_CONC),
+        where=flowing,
+    )
+    np.testing.assert_allclose(
+        sim[f"{TRACER}_riv"].to_numpy(), expected_riv, rtol=1e-9, atol=1e-15
+    )
+
+    delivered: float = float(
+        np.sum(q_sim[flowing] * sim[f"{TRACER}_riv"].to_numpy()[flowing])
+    )
+    expected_load: float = float(np.sum(q_sim[flowing])) * TRACER_CONC
+    assert delivered == pytest.approx(expected_load, rel=1e-6)
+
+
+@pytest.mark.slow
+def test_uniform_tracer_survives_vertical_aggregation() -> None:
+    """Two columns draining into one zone must conserve the tracer vertically.
+
+    The aggregation ratios (0.7, 0.3) are already pinned for the water fluxes by
+    `test_area_scaling.py`; this pins that the solute coupling applies them too.
+    """
+    sim, _hydro = run_tracer(aggregating_model([0.7, 0.3]), AGG_ZONES)
+    assert_uniform(sim, AGG_ZONES)
+
+
+def test_uniform_areas_are_unchanged() -> None:
+    """Equal areas make the scaled matrices equal the adjacency.
+
+    The invariant holds both before and after the fix here, which is the guard
+    that the change is behaviour-neutral for the equal-split models the
+    calibrations and GUI presets use.
+    """
+    sim, _hydro = run_tracer(lateral_model([0.5, 0.5]), LATERAL_ZONES, steps=60)
+    assert_uniform(sim, LATERAL_ZONES)
+
+
+def test_zone_scales_and_weights_for_the_tracer_models() -> None:
+    """State the geometry these tests rely on, so a failure reads clearly."""
+    model = lateral_model([0.9, 0.1])
+    np.testing.assert_allclose(model.zone_scales, [0.9, 0.1, 0.9, 0.1, 0.9, 0.1])
+    # Lateral edges (receiver row, donor column): hillslope -> riparian = 9.0.
+    assert model.lat_mat_scaled[1, 0] == pytest.approx(9.0)
+    assert model.lat_mat_scaled[3, 2] == pytest.approx(9.0)
+    assert model.lat_mat_scaled[5, 4] == pytest.approx(9.0)
+    # The adjacency these tests rule out: same connectivity, no area weights.
+    assert model.lat_mat[1, 0] == pytest.approx(1.0)
