@@ -244,6 +244,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 > **Breaking changes** — the following alter public behavior or APIs.
 
+- **The `{mineral}_rate_{zone}` result columns are now reported per unit
+  area of each zone's own footprint (mol per m² of that zone's area per
+  day), not per liter of its water (mol per L per day).** The zone solver
+  still computes the rate per liter of the zone's water; the model
+  multiplies that per-liter rate by the same row's zone water storage
+  (mm, under the 1 mm × 1 m² = 1 L convention) before writing the column.
+  No new columns and no scale factor — the value is per m² of the zone's
+  *own* area. Old saved runs and pickles hold the per-liter value and
+  will be misread as mol per m² per day; no migration is provided.
 - Model runs **write to disk by default** (see *Added*). Opt out per call with
   `save_results=False` / `write_time_series_results=False`.
 - `run_batch`'s `write_time_series_results` was `bool = False` (off) and is
