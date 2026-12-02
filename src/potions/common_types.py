@@ -3,6 +3,7 @@ from typing import (
     Callable,
     Final,
     Literal,
+    NewType,
     Optional,
     TYPE_CHECKING,
     TypeVar,
@@ -25,6 +26,15 @@ M = TypeVar("M", bound=int)
 N = TypeVar("N", bound=int)
 Vector = np.ndarray[tuple[N], np.dtype[f64]]
 Matrix = np.ndarray[tuple[M, N], np.dtype[f64]]
+
+# Connectivity matrix used as a *mass coupling weight* by the reactive-transport
+# driver: receiver row, donor column, with every edge carrying the donor/receiver
+# area ratio `s_d / s_r`. Distinct from a plain adjacency matrix on purpose: the
+# driver multiplies donor-area mole rows by these weights, so handing it a 0/1
+# adjacency drops `1 - s_r / s_d` of the donor's moles at every unequal-area edge.
+MassCouplingMatrix = NewType(
+    "MassCouplingMatrix", np.ndarray[tuple[int, int], np.dtype[f64]]
+)
 
 
 @dataclass(frozen=True)
