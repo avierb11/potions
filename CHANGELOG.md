@@ -221,6 +221,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   forward-rate dependence so the dissolution driving term stays pinned
   at 1 and the acidity input stays calibratable through the usual
   per-mineral kinetic parameters.
+- **`MassCouplingMatrix`** in `potions.common_types`: the type of the matrices
+  that couple reactive-transport zones.  It is a branded `ndarray` whose
+  entries are the donor/receiver area ratios `s_d / s_r` per graph edge (zero
+  where the zones are unconnected), so handing the plain 0/1 adjacency to the
+  reactive-transport driver is a `mypy` error instead of a silent loss of
+  solute (see *Changed*).  `HydrologicalModel.lat_mat_scaled` /
+  `vert_mat_scaled` build it, and `run_zone_steps` now asks for it.
+- **Reactive-transport mass-conservation tests** in
+  `src/potions/tests/test_rt_mass_conservation.py`: a conservative tracer
+  (chloride, with reactions and speciation switched off) injected at one
+  concentration in every zone, and in precipitation, must stay at that
+  concentration in every zone and deliver its full molar load to the river —
+  under a hillslope/riparian split of 9 to 1, and under two surface columns
+  aggregating into one ground zone at 0.7 / 0.3.  An equal-area case pins that
+  the fix is behaviour-neutral for equal-split models, and a slow test runs
+  `mypy` over both spellings of the coupling call to prove the wrong one is
+  refused.
 
 ### Changed
 
@@ -252,6 +269,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Multi-zone runs with unequal `scales` will therefore produce different
   (correct) discharge than before. Single-zone models (`scales=[1.0]`) are
   numerically unchanged.
+- **Inter-zone solute masses are now area-weighted, matching inter-zone water
+  fluxes** — the same convention as the previous entry, now applied to
+  reactive transport. The reactive-transport driver coupled zones with the plain
+  0/1 adjacency while dividing by area-weighted inflow, so a lateral edge from
+  donor `d` to receiver `r` handed over only `s_r / s_d` of the donor's moles.
+  On a hillslope nine times the area of its riparian zone, a conservative tracer
+  injected at 1.00e-3 in every zone settled at 1.34e-4 (`surface_rp`) and
+  1.61e-4 (`ground_rp`), about one-sixth of the molar load the catchment's
+  discharge should carry reached the river, and two surface columns aggregating
+  into one ground zone *created* solute (the receiving zone climbed to 1.41e-3).
+  `run_zone_steps` now takes `lat_mat_scaled` / `vert_mat_scaled`, typed as
+  `MassCouplingMatrix`, so passing the adjacency is a type error at every call
+  site rather than a quiet one. A tracer now holds its injected concentration in
+  every zone and delivers its whole load to the river. Models with unequal
+  `scales` therefore produce different (correct) solute concentrations than
+  before, and solute parameters calibrated against the old coupling will need
+  re-calibrating; `scales=[1.0]` and equal-split models — including the GUI's
+  lateral presets, which use the default equal `scales` — are numerically
+  unchanged. The outgoing-mass buffers (`lat_mass_init` / `vert_mass_init`, and
+  the coupling rows in the failed-step resume payload) are unchanged: they stay
+  in the donor's own-area units, the area weight being applied when a receiving
+  zone reads them, which is what makes resuming an interrupted Gauss-Seidel sweep
+  reproduce an uninterrupted one.
 - Partition scales must now be **strictly positive** (previously
   non-negative): a zero-area zone would make the donor/receiver ratio
   undefined. `ModelStructureError` is raised for `s <= 0`.
