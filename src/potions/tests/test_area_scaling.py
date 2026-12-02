@@ -87,8 +87,12 @@ def test_river_row_carries_receiver_scale() -> None:
 
 
 def test_unweighted_lat_mat_unchanged() -> None:
-    # The plain adjacency matrix remains 0/1 (used by the RT coupling, which
-    # mixes *concentrations* using water fluxes that are already area-weighted).
+    # The plain adjacency matrix stays 0/1: it describes graph *structure*
+    # (river-zone detection, layer validation, the connectivity a model is built
+    # from). It is *not* the reactive-transport coupling weight - `run_zone_steps`
+    # takes `lat_mat_scaled`, because the inflow denominator it divides by is
+    # already area-weighted and the mole numerator must carry the same
+    # `s_d / s_r` factor.
     m = TwoColumnModel(scales=[0.75, 0.25])
     lat = m.lat_mat
     assert lat[1, 0] == pytest.approx(1.0)

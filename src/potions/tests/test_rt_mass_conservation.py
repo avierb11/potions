@@ -11,6 +11,12 @@ The invariant is parameter-free: it holds for any hydraulic parameters, so a
 failure here is a transport bug, not a calibration artefact.
 """
 
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -25,6 +31,7 @@ from ..core import (
     SubsurfaceZoneB,
     SurfaceZone,
     ZoneDimensions,
+    run_zone_steps,
 )
 from ..hydro_model import SIM_Q_NAME
 from ..model import Model
@@ -226,3 +233,93 @@ def test_zone_scales_and_weights_for_the_tracer_models() -> None:
     assert model.lat_mat_scaled[5, 4] == pytest.approx(9.0)
     # The adjacency these tests rule out: same connectivity, no area weights.
     assert model.lat_mat[1, 0] == pytest.approx(1.0)
+
+
+def test_the_driver_refuses_an_unweighted_adjacency() -> None:
+    """Pin the type-level guard: the adjacency is not an acceptable argument.
+
+    `mypy --strict` implies `warn_unused_ignores`, so the two ignores below are
+    themselves the assertion: as long as `run_zone_steps` requires
+    `MassCouplingMatrix`, mypy accepts them; if someone loosens the parameter
+    type back to a plain array, each ignore becomes *unused* and
+    `mypy --strict src/potions` fails on this file.
+
+    The call itself is a vacuous sweep - no zones, no forcings - so it costs
+    nothing at runtime and only has to be well-formed.
+    """
+    model: LateralThreeLayerModel = lateral_model([0.9, 0.1])
+    steps, failure = run_zone_steps(
+        [],
+        np.zeros((0, 0), dtype=np.float64),
+        [],
+        model.lat_mat,  # type: ignore[arg-type]
+        model.vert_mat,  # type: ignore[arg-type]
+        [],
+        1.0,
+    )
+    assert steps == []
+    assert failure is None
+
+
+GUARD_SNIPPET: str = textwrap.dedent(
+    """
+    import numpy as np
+
+    from potions.core import run_zone_steps
+    from potions.hydro_model import HydrologicalModel
+
+
+    def uses_the_adjacency(m: HydrologicalModel) -> None:
+        run_zone_steps([], np.zeros((0, 0)), [], m.lat_mat, m.vert_mat, [], 1.0)
+
+
+    def uses_the_scaled_matrices(m: HydrologicalModel) -> None:
+        run_zone_steps(
+            [], np.zeros((0, 0)), [], m.lat_mat_scaled, m.vert_mat_scaled, [], 1.0
+        )
+    """
+)
+
+
+@pytest.mark.slow
+def test_mypy_rejects_an_unweighted_coupling_matrix(tmp_path: Path) -> None:
+    """Run mypy over both spellings and require the wrong one to be refused.
+
+    The in-tree negative test above only fails if someone runs mypy over this
+    package; this test makes the guarantee executable from `pytest -m slow`, so
+    a future "simplify back to `lat_mat`" is caught by the suite as well.
+
+    `--follow-imports=silent` keeps the check to the snippet's own errors - the
+    package's pre-existing errors stay out of the count, which is why the
+    assertions are made on the snippet's lines and never on the totals.
+    """
+    if subprocess.run(
+        [sys.executable, "-m", "mypy", "--version"], capture_output=True
+    ).returncode:
+        pytest.skip("mypy is not installed in this environment")
+
+    snippet: Path = tmp_path / "guard_snippet.py"
+    snippet.write_text(GUARD_SNIPPET)
+    # `potions` lives in `<repo>/src`, which mypy only searches when told to.
+    src_dir: Path = Path(__file__).resolve().parents[2]
+    proc: subprocess.CompletedProcess[str] = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            "--follow-imports=silent",
+            str(snippet),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env={**os.environ, "MYPYPATH": str(src_dir)},
+    )
+
+    errors: list[str] = [ln for ln in proc.stdout.splitlines() if str(snippet) in ln]
+    # Exactly the two arguments of `uses_the_adjacency`; `uses_the_scaled_matrices`
+    # must add none.
+    assert len(errors) == 2, errors
+    assert all("MassCouplingMatrix" in ln for ln in errors), errors
+    assert all(ln.endswith("[arg-type]") for ln in errors), errors
