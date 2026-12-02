@@ -233,7 +233,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (chloride, with reactions and speciation switched off) injected at one
   concentration in every zone, and in precipitation, must stay at that
   concentration in every zone and deliver its full molar load to the river —
-  under a hillslope/riparian split of 9 to 1, and under two surface columns
+  under a hillslope/riparian split of 9 to 1, at the 3-to-2 split the
+  calibration GUI fits at its midpoint bound, and under two surface columns
   aggregating into one ground zone at 0.7 / 0.3.  An equal-area case pins that
   the fix is behaviour-neutral for equal-split models, and a slow test runs
   `mypy` over both spellings of the coupling call to prove the wrong one is
@@ -285,9 +286,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   every zone and delivers its whole load to the river. Models with unequal
   `scales` therefore produce different (correct) solute concentrations than
   before, and solute parameters calibrated against the old coupling will need
-  re-calibrating; `scales=[1.0]` and equal-split models — including the GUI's
-  lateral presets, which use the default equal `scales` — are numerically
-  unchanged. The outgoing-mass buffers (`lat_mass_init` / `vert_mass_init`, and
+  re-calibrating. `scales=[1.0]` and equal-split models are numerically
+  unchanged; the GUI is *not* one of them, because its catchment split is itself
+  a calibrated parameter (`proportion.1`, which `hydro_from_array` reads as the
+  model's area fractions, `hydro_model.py:1587-1633`), so a GUI run whose fitted
+  split is unequal shifts — the midpoint objectives pinned in
+  `src/potions/tests/test_gui.py` and `baseline_midpoint.json` are re-recorded
+  for that reason. The outgoing-mass buffers (`lat_mass_init` / `vert_mass_init`, and
   the coupling rows in the failed-step resume payload) are unchanged: they stay
   in the donor's own-area units, the area weight being applied when a receiving
   zone reads them, which is what makes resuming an interrupted Gauss-Seidel sweep
