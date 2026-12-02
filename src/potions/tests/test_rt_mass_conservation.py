@@ -142,7 +142,6 @@ def assert_uniform(sim: pd.DataFrame, names: tuple[str, ...]) -> None:
     np.testing.assert_allclose(river, TRACER_CONC, rtol=1e-6, atol=1e-12)
 
 
-@pytest.mark.slow
 def test_uniform_tracer_stays_uniform_with_unequal_areas() -> None:
     """A hillslope 9x the area of its riparian zone must not dilute it.
 
@@ -155,7 +154,6 @@ def test_uniform_tracer_stays_uniform_with_unequal_areas() -> None:
     assert_uniform(sim, LATERAL_ZONES)
 
 
-@pytest.mark.slow
 def test_river_load_matches_the_area_weighted_discharge() -> None:
     """The molar load leaving the catchment is `streamflow_sim x C0`.
 
@@ -197,7 +195,6 @@ def test_river_load_matches_the_area_weighted_discharge() -> None:
     assert delivered == pytest.approx(expected_load, rel=1e-6)
 
 
-@pytest.mark.slow
 def test_uniform_tracer_survives_vertical_aggregation() -> None:
     """Two columns draining into one zone must conserve the tracer vertically.
 
