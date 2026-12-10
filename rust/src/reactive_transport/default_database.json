@@ -34816,6 +34816,18 @@
       ],
       "molar_volume": 23.94
     },
+    "Pyrite_Simple(s)": {
+      "name": "Pyrite_Simple(s)",
+      "molar_mass": 119.979,
+      "stoichiometry": {
+        "H+": 1.0,
+        "Pyrite_Simple(s)": -1.0
+      },
+      "eq_consts": [
+        300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0, 300.0
+      ],
+      "molar_volume": 23.94
+    },
     "Pyrolusite": {
       "name": "Pyrolusite",
       "molar_mass": 86.9368,
@@ -41103,6 +41115,14 @@
         "dependence": {
           "Fe+++": 0.62
         }
+      }
+    },
+    "Pyrite_Simple(s)": {
+      "default": {
+        "mineral_name": "Pyrite_Simple(s)",
+        "label": "default",
+        "rate_constant": -6.0,
+        "dependence": {}
       }
     },
     "Fe(OH)2": {

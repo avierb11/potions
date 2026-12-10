@@ -153,13 +153,16 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog as QFileDialog,
+    QGridLayout,
     QHeaderView,
     QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
     QProgressBar,
+    QPushButton,
     QStatusBar,
     QStyle,
     QStyleOptionButton,
@@ -233,6 +236,7 @@ from potions.gui.network_specs import (
 from potions.gui.param_panel import ParamPanel
 from potions.gui.plots import (
     build_objective_table,
+    build_load_objective_table,
     make_conc_discharge_figure,
     make_gradient_figure,
     make_hydrology_figure,
@@ -246,6 +250,11 @@ from potions.gui.plots import (
     make_zone_concentrations_figure,
 )
 from potions.gui.proc_pool import ModelRunSession
+from potions.gui.rt_calibration import (
+    RtCalibrationSettings,
+    RtCalibrationWorker,
+    ask_rt_calibration_settings,
+)
 from potions.gui.state import (
     MODE_FULL,
     MODE_HYDRO,
@@ -330,13 +339,22 @@ SPINNER_FRAMES: Final[tuple[str, ...]] = ("▖", "▘", "▝", "▗")
 
 # The fixed objective panel's contents margins (px) in the order
 # left, top, right, bottom: the panel is sized exactly to fit its
-# heading and table plus these margins, so they are the only
-# padding around them.
+# blocks plus these margins, so they are the only padding around
+# them.
 OBJECTIVE_PANEL_MARGINS: Final[tuple[int, int, int, int]] = (12, 4, 12, 8)
 
 # The vertical spacing (px) between the fixed objective panel's
-# heading and its table.
+# consecutive visible blocks (headings, tables, the weights grid).
 OBJECTIVE_PANEL_SPACING: Final[int] = 4
+
+# The horizontal spacing (px) between one objective table and the
+# weights grid beside it, and between the columns of that grid (its
+# metric-label column and each target's spin-box column).
+OBJECTIVE_WEIGHTS_SPACING: Final[int] = 8
+
+# The vertical spacing (px) between the rows of an objective weights
+# grid (its target-label row and each metric's row of spin boxes).
+OBJECTIVE_WEIGHTS_ROW_SPACING: Final[int] = 2
 
 # The metrics the line search can optimize: the metrics with 1 as
 # their optimal value, so the search maximizes them (minimizing
@@ -474,48 +492,38 @@ def decode_dock_state(encoded: str | None) -> QByteArray | None:
 
 
 def objective_panel_size(
-    heading_size: QSize,
-    column_widths: list[int],
-    row_heights: list[int],
-    vertical_header_width: int,
-    horizontal_header_height: int,
-    frame_width: int,
+    blocks: Sequence[tuple[int, int]],
     margins: tuple[int, int, int, int],
     spacing: int,
 ) -> tuple[int, int]:
     """
-    The fixed objective panel's size that exactly fits its contents.
+    The fixed objective panel's size that exactly fits its stacked blocks.
 
-    The width is the wider of the heading's hint and the table's
-    full width (the row-header column, every column section, and
-    the frame on both sides); the height stacks the heading, the
-    table (the column-header row, every row section, and the
-    frame), the panel's contents margins, and the heading-to-table
-    spacing.  Holding the panel at exactly this size means neither
-    scrollbar can ever be needed.
+    Each block is one visible piece of the panel's column (a heading,
+    a table, the weights grid) as its own ``(width, height)``
+    measurement; the panel's width is the widest block's plus the left
+    and right margins, and its height stacks every block's height,
+    separated by the layout's spacing, under the top and bottom
+    margins.  Holding the panel at exactly this size means neither
+    table's scrollbar can ever be needed.
 
     Args:
-        heading_size: The heading label's size hint.
-        column_widths: The table's per-column rendered section
-            sizes (what the view actually draws after
-            re-resizing to contents).
-        row_heights: The table's per-row rendered section sizes.
-        vertical_header_width: The row-header column's width.
-        horizontal_header_height: The column-header row's height.
-        frame_width: The table view's frame width, per side.
+        blocks: The visible blocks' sizes, top to bottom, as
+            ``(width, height)`` pairs.
         margins: The panel's contents margins (left, top, right,
             bottom).
-        spacing: The panel's layout spacing between the heading
-            and the table.
+        spacing: The panel layout's spacing between consecutive
+            visible blocks.
 
     Returns:
         The panel's (width, height).
     """
-    table_w: int = vertical_header_width + sum(column_widths) + 2 * frame_width
-    table_h: int = horizontal_header_height + sum(row_heights) + 2 * frame_width
-    panel_w: int = max(heading_size.width(), table_w) + margins[0] + margins[2]
-    panel_h: int = heading_size.height() + table_h + margins[1] + margins[3] + spacing
-    return (panel_w, panel_h)
+    panel_w: int = max((width for width, _ in blocks), default=0)
+    panel_w += margins[0] + margins[2]
+    panel_h: int = sum(height for _, height in blocks)
+    if blocks:
+        panel_h += spacing * (len(blocks) - 1)
+    return (panel_w, panel_h + margins[1] + margins[3])
 
 
 class CapturingStream:
@@ -1131,8 +1139,8 @@ class LineSearchOutcome:
 
     A successful job carries the searched objectives' value
     profile (one row per evaluated point: the step ``t`` as
-    index, the searched value — the equal-weighted sum of the
-    selected terms — and one column per selected term, plus
+    index, the searched value — the weighted sum of the selected
+    terms — and one column per selected term, plus
     every free parameter's value, as columns), the best point's
     parameter vector and results (so the window can adopt them),
     and the path of the CSV the profile was written to; a failed
@@ -1198,12 +1206,13 @@ class LineSearchWorker(QThread):
     """
     One line search job on a worker thread.
 
-    The job follows the steepest ascent of the equal-weighted sum
-    of the selected objective terms from the base point: when the
+    The job follows the steepest ascent of the weighted sum of
+    the selected objective terms from the base point: when the
     direction was not handed in, it is computed by the same
     forward differences as the *Gradients* job (each free
-    parameter raised once, the selected terms' sum scored at each
-    point), and the sum is then searched along the ascent line by
+    parameter raised once, the selected terms' weighted sum
+    scored at each point), and the sum is then searched along the
+    ascent line by
     the wave schedule of `potions.line_search`: a grid of steps
     across the interval that keeps every parameter inside the
     current bounds, then recentered waves around the best steps
@@ -1246,7 +1255,9 @@ class LineSearchWorker(QThread):
             forward differences.
         terms: The objective terms to search, as
             ``"target: metric"`` labels, in the objective
-            table's row order.
+            tables' row order.
+        weights: The per-term coefficients (a term absent here
+            weighs 1.0) each term carries in the searched sum.
         mode: The run mode (`MODE_FULL` or `MODE_HYDRO`) the
             points run in.
         data_path: The path of the record file the job's session
@@ -1280,6 +1291,7 @@ class LineSearchWorker(QThread):
         model_key: str = DEFAULT_MODEL_KEY,
         network: pt.ReactionNetwork | None = None,
         column_map: dict[str, str | None] | None = None,
+        weights: dict[str, float] | None = None,
         simulation: SimulationPeriod | None = None,
         parent: QObject | None = None,
     ) -> None:
@@ -1288,6 +1300,10 @@ class LineSearchWorker(QThread):
         self._steps: list[Perturbation] = steps
         self._direction: np.ndarray | None = direction
         self._terms: list[str] = terms
+        self._weight_values: np.ndarray = np.array(
+            [float((weights or {}).get(term, 1.0)) for term in terms],
+            dtype=np.float64,
+        )
         self._mode: str = mode
         self._data_path: str = data_path
         self._bounds: dict[str, tuple[float, float]] = bounds
@@ -1329,6 +1345,11 @@ class LineSearchWorker(QThread):
         The job's selected objectives' values at one point's
         results, one entry per term.
 
+        The entries are the raw metric values, not the weighted
+        ones: the weighting belongs to the sums (`_weighted_terms`),
+        and the profile's per-term columns show what each term
+        actually scored.
+
         Args:
             results: One point's model results.
 
@@ -1346,6 +1367,20 @@ class LineSearchWorker(QThread):
             ],
             dtype=np.float64,
         )
+
+    def _weighted_terms(self, values: np.ndarray) -> np.ndarray:
+        """
+        One point's per-term values scaled by the terms' weights.
+
+        Args:
+            values: The point's raw per-term values (NaN entries
+                stay NaN).
+
+        Returns:
+            The weighted per-term values, in the terms' order.
+        """
+        weighted: np.ndarray = values * self._weight_values
+        return weighted
 
     def _failed_outcome(
         self, error: str, started: float
@@ -1383,7 +1418,8 @@ class LineSearchWorker(QThread):
         deduplicated against the base point, the perturbation the
         *Gradients* job's forward side uses — and the direction is
         then the forward-difference gradient of the selected
-        terms' sum, normalized to unit length and expanded to the
+        terms' weighted sum, normalized to unit length and
+        expanded to the
         parameter vector's space (a pinned parameter's component
         stays zero).
 
@@ -1518,7 +1554,9 @@ class LineSearchWorker(QThread):
                 value: float = (
                     float("nan")
                     if isinstance(payload, str)
-                    else float(np.sum(self._point_values(payload)))
+                    else float(
+                        np.sum(self._weighted_terms(self._point_values(payload)))
+                    )
                 )
                 value_memo[key] = value
                 values.append(value)
@@ -1531,7 +1569,9 @@ class LineSearchWorker(QThread):
             if self._base_results is not None:
                 payload_memo[base_key] = self._base_results
                 value_memo[base_key] = float(
-                    np.sum(self._point_values(self._base_results))
+                    np.sum(
+                        self._weighted_terms(self._point_values(self._base_results))
+                    )
                 )
             else:
                 base_failures: list[str] = []
@@ -1650,13 +1690,13 @@ class LineSearchWorker(QThread):
                         [float(value) for value in self._point_values(row_payload)]
                     )
             all_term_values: np.ndarray = np.array(term_rows, dtype=np.float64)
-            # A point's value is the sum of the selected
+            # A point's value is the weighted sum of the selected
             # objectives' values: a point whose run failed or that
             # missed a term carries a missing value (its missing
             # term keeps the sum missing).
             values_array: np.ndarray = np.where(
                 np.isfinite(all_term_values).all(axis=1),
-                np.sum(all_term_values, axis=1),
+                np.sum(self._weighted_terms(all_term_values), axis=1),
                 float("nan"),
             )
             failed_points: int = sum(
@@ -2306,6 +2346,7 @@ class MainWindow(QMainWindow):
             | GradientWorker
             | LineSearchWorker
             | CalibrationWorker
+            | RtCalibrationWorker
             | None
         ) = None
         # The generation of the latest started run; an outcome with
@@ -2347,9 +2388,15 @@ class MainWindow(QMainWindow):
         self._line_search_state: LineSearchSnapshot | None = None
         # The objective table cells the user checked as line search
         # objectives (as ``"target: metric"`` terms); None for an
-        # unset selection, which searches every selectable term.
+        # unset selection, which searches every selectable term
+        # except the load terms.
         # Restored from a saved run; never set by a run's results.
         self._objective_terms: frozenset[str] | None = None
+        # The per-term coefficients (term label to weight) the
+        # objective sum is weighted with; a term the user never
+        # touched is absent and weighs 1.0.  Restored from a saved
+        # run; never set by a run's results.
+        self._objective_weights: dict[str, float] = {}
         # Set when a model switch asked for a run but a worker was
         # still in flight; the run starts once that worker ends.
         self._pending_run_after_worker: bool = False
@@ -2382,6 +2429,13 @@ class MainWindow(QMainWindow):
                 min(initial[1], screen_area.height()),
             )
         self.resize(*initial)
+        # Allow the window to shrink narrow enough for the toolbar to
+        # elide (its extension button collecting items that no longer
+        # fit), even when the objective panel's fixed size would
+        # otherwise pin the window wider.  The objective panel clips
+        # under pressure, its full contents staying available via the
+        # parameter panel's scrollbars.
+        self.setMinimumWidth(600)
 
         self._build_ui()
         self._build_actions()
@@ -2661,10 +2715,11 @@ class MainWindow(QMainWindow):
         )
         self._line_search_action.setToolTip(
             "Follow the steepest ascent of the selected objective "
-            "functions' equal-weighted sum from the current "
+            "functions' weighted sum from the current "
             "parameters: check the cells of the objective table to "
             "select any combination of its KGE, LogKGE, NSE, or "
-            "LogNSE values, and the job searches the sum along the "
+            "LogNSE values, set their weights in the spin boxes, "
+            "and the job searches the sum along the "
             "ascent line inside the current parameter bounds: a "
             "first grid of steps across the interval the bounds "
             "allow, then recentered waves around the best steps "
@@ -2674,7 +2729,9 @@ class MainWindow(QMainWindow):
             "adopts the point with the best value (the searchable "
             "metrics have 1 as their optimal value, so the search "
             "maximizes the sum; if no cell has ever been checked, "
-            "every selectable term is searched, but unchecking "
+            "every selectable term is searched except the load "
+            "terms (a load objective is searched only when its "
+            "cell is checked), but unchecking "
             "every checked cell refuses the search).  "
             "When a gradient job has already run at these "
             "parameters its matrix supplies the direction; "
@@ -2769,9 +2826,12 @@ class MainWindow(QMainWindow):
         """
         Build the thin strip along the window's bottom edge.
 
-        The strip carries the progress bar and the elapsed-time
-        label; it is hidden except while a job (a run, a gradient
-        computation, or a line search) is in flight.  The bar is
+        The strip carries the progress bar, the elapsed-time label,
+        and the two controls a pausable calibration job uses; the
+        strip is hidden except while a job (a run, a gradient
+        computation, a line search, or a calibration) is in flight,
+        and the calibration controls are hidden except while a
+        full-mode calibration is.  The bar is
         indeterminate at rest and becomes determinate while a job
         reports its completed steps (`progress_step`); the job's
         finish handlers restore the indeterminate rest state.
@@ -2789,12 +2849,42 @@ class MainWindow(QMainWindow):
         self._progress_bar.setRange(0, 0)
         self._progress_bar.setTextVisible(False)
         self._elapsed_label: QLabel = QLabel("")
+        # The calibration's generation controls: shown only while a
+        # full-mode calibration job is in flight, because a full-mode
+        # generation is the one job the window can stop between (a
+        # pause lands at a generation boundary, never inside one).
+        self._pause_calibration_button: QPushButton = QPushButton(
+            "Pause calibration"
+        )
+        self._pause_calibration_button.setToolTip(
+            "Stop the calibration after the generation it is running now, "
+            "and resume from exactly that point."
+        )
+        self._pause_calibration_button.clicked.connect(
+            self._on_pause_calibration_clicked
+        )
+        self._finish_calibration_button: QPushButton = QPushButton("Finish now")
+        self._finish_calibration_button.setToolTip(
+            "End the calibration at the next generation boundary and keep "
+            "the best parameters found so far."
+        )
+        self._finish_calibration_button.clicked.connect(
+            self._on_finish_calibration_clicked
+        )
+        # Whether the user has already asked a calibration to finish early:
+        # while that request is pending the pause control stays disabled,
+        # because the job cannot be resumed after it.
+        self._calibration_finish_requested: bool = False
         self._progress_strip: QWidget = QWidget(self)
         strip_layout: QHBoxLayout = QHBoxLayout(self._progress_strip)
         strip_layout.setContentsMargins(8, 4, 8, 4)
         strip_layout.setSpacing(8)
         strip_layout.addWidget(self._progress_bar, 1)
+        strip_layout.addWidget(self._pause_calibration_button)
+        strip_layout.addWidget(self._finish_calibration_button)
         strip_layout.addWidget(self._elapsed_label)
+        self._pause_calibration_button.hide()
+        self._finish_calibration_button.hide()
         self._progress_strip.hide()
 
     def _on_progress_step(self, done: int, total: int) -> None:
@@ -2834,39 +2924,197 @@ class MainWindow(QMainWindow):
         Build the fixed-size objective panel, left of the parameter
         panel.
 
-        The panel holds the objective table's heading and the table
-        itself and nothing else: the metric note that used to sit
-        under the table now lives in the heading's tooltip, so the
-        panel stays as small as the table needs to be, and the
-        window's width is driven by the parameter panel instead of
-        the table.
+        The panel stacks two sections, each one objective table with
+        its weights grid beside it: the objective table (the
+        streamflow and solute concentration columns) with the grid of
+        those columns' weights, and the load objective table (the
+        per-solute mass-flux columns) with the grid of the load
+        columns' weights.  Each weights grid mirrors the table next to
+        it — a row of spin boxes per searchable metric, one column per
+        target, each box holding that term's coefficient in the
+        objective sum — so the weights read as the table's own shape
+        rather than as a list of term names.  Keeping each grid beside
+        its table is what holds the panel to the height of the two
+        tables: a reactive transport run with measured streamflow has
+        a selectable cell in every row and column of both tables, and
+        listing those terms one per row would make the panel taller
+        than a screen and push the window past it.  The metric note
+        that used to sit under the table lives in the heading's
+        tooltip, so the panel stays as small as its contents need to
+        be, and the window's width is driven by the parameter panel
+        instead of the tables.  The load section is hidden while the
+        load table has no columns (a run that reported no load
+        objectives), and a weights grid is hidden while it holds no
+        spin box; `_fit_objective_panel` sizes the panel to the
+        visible blocks only.
         """
         self._objective_model: ObjectiveTableModel = ObjectiveTableModel(self)
-        self._objective_table: QTableView = QTableView(self)
-        self._objective_table.setModel(self._objective_model)
-        self._objective_table.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
+        self._objective_table: QTableView = self._build_objective_view(
+            self._objective_model
         )
-        self._objective_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.NoSelection
+        self._load_objective_model: ObjectiveTableModel = ObjectiveTableModel(self)
+        self._load_objective_table: QTableView = self._build_objective_view(
+            self._load_objective_model
         )
-        self._objective_table.setShowGrid(False)
+
+        self._objective_heading: QLabel = QLabel("<b>Objective functions</b>")
+        self._objective_heading.setToolTip(METRIC_NOTES)
+        self._load_objective_heading: QLabel = QLabel("<b>Load objectives</b>")
+        self._load_objective_heading.setToolTip(
+            "The same metrics, computed on each solute's mass flux "
+            "(concentration times streamflow) instead of its "
+            "concentration."
+        )
+
+        # Each section's weights: its heading over its grid, in a
+        # panel that hides as a whole when the grid holds no spin box.
+        # The grids are laid out and rebuilt whenever the objective
+        # tables change (`_rebuild_objective_weights`).
+        weights_note: str = (
+            "Each term's coefficient in the weighted objective sum "
+            "the line search and calibration maximize; a weight of "
+            "5 makes that term count five times as much."
+        )
+        self._objective_weights_heading: QLabel = QLabel("<b>Objective weights</b>")
+        self._objective_weights_heading.setToolTip(weights_note)
+        self._objective_weights_panel: QWidget = QWidget(self)
+        self._objective_weights_grid: QGridLayout = QGridLayout()
+        self._build_objective_weights_layout(
+            self._objective_weights_panel,
+            self._objective_weights_heading,
+            self._objective_weights_grid,
+        )
+        self._load_objective_weights_heading: QLabel = QLabel(
+            "<b>Load objective weights</b>"
+        )
+        self._load_objective_weights_heading.setToolTip(weights_note)
+        self._load_objective_weights_panel: QWidget = QWidget(self)
+        self._load_objective_weights_grid: QGridLayout = QGridLayout()
+        self._build_objective_weights_layout(
+            self._load_objective_weights_panel,
+            self._load_objective_weights_heading,
+            self._load_objective_weights_grid,
+        )
+
+        self._objective_row: QWidget = self._build_objective_row(
+            self._objective_table,
+            self._objective_weights_panel,
+        )
+        self._load_objective_row: QWidget = self._build_objective_row(
+            self._load_objective_table,
+            self._load_objective_weights_panel,
+        )
+
+        layout: QVBoxLayout = QVBoxLayout()
+        layout.setContentsMargins(*OBJECTIVE_PANEL_MARGINS)
+        layout.setSpacing(OBJECTIVE_PANEL_SPACING)
+        layout.addWidget(self._objective_heading)
+        layout.addWidget(self._objective_row)
+        layout.addWidget(self._load_objective_heading)
+        layout.addWidget(self._load_objective_row)
+        self._objective_panel: QWidget = QWidget(self)
+        self._objective_panel.setLayout(layout)
+        # No term is selectable before the first run, so both weights
+        # sections start hidden exactly as `_rebuild_objective_weights`
+        # leaves them for an empty grid: `_fit_objective_panel` counts
+        # a block only for a visible section, and a hidden one
+        # collapses in the layout (with the spacing before it).
+        for heading, panel in (
+            (
+                self._objective_weights_heading,
+                self._objective_weights_panel,
+            ),
+            (
+                self._load_objective_weights_heading,
+                self._load_objective_weights_panel,
+            ),
+        ):
+            heading.setVisible(False)
+            panel.setVisible(False)
+
+    def _build_objective_weights_layout(
+        self,
+        panel: QWidget,
+        heading: QLabel,
+        grid: QGridLayout,
+    ) -> None:
+        """
+        Lay out one section's weights panel: its heading over its grid.
+
+        The grid is installed as a sub-layout rather than as its own
+        widget so the panel is the one widget the section shows and
+        hides, and rebuilding the grid (which takes its items out and
+        deletes them) never has to move the heading.
+
+        Args:
+            panel: The panel widget the weights live in.
+            heading: The section's weights heading.
+            grid: The grid the weights are laid out in; it has no
+                parent of its own, since the panel's layout owns it.
+        """
+        layout: QVBoxLayout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(OBJECTIVE_PANEL_SPACING)
+        layout.addWidget(heading, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(grid)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(OBJECTIVE_WEIGHTS_SPACING)
+        grid.setVerticalSpacing(OBJECTIVE_WEIGHTS_ROW_SPACING)
+
+    def _build_objective_row(
+        self,
+        table: QTableView,
+        weights_panel: QWidget,
+    ) -> QWidget:
+        """
+        Build one objective section's row: its table beside its weights.
+
+        Both widgets are top-aligned so the spin boxes start at the
+        same height as the table's own rows.
+
+        Args:
+            table: The section's objective table.
+            weights_panel: The section's weights panel.
+
+        Returns:
+            The row widget holding both, laid out side by side.
+        """
+        row: QWidget = QWidget(self)
+        layout: QHBoxLayout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(OBJECTIVE_WEIGHTS_SPACING)
+        layout.addWidget(table, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(weights_panel, 0, Qt.AlignmentFlag.AlignTop)
+        return row
+
+    def _build_objective_view(self, model: ObjectiveTableModel) -> QTableView:
+        """
+        Build one checkbox-bearing objective table view over `model`.
+
+        Args:
+            model: The item model the view shows.
+
+        Returns:
+            The configured table view (its viewport event filter
+            wired to the window's toggle handler).
+        """
+        table: QTableView = QTableView(self)
+        table.setModel(model)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setShowGrid(False)
         # The panel is sized exactly to the table's contents (see
         # `_fit_objective_panel`), so the view never needs to
         # scroll: the bar policies stay off so no bar space is ever
         # reserved.
-        self._objective_table.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self._objective_table.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # The row headers (the metric labels) identify what each row
         # measures, so they stay visible.
-        self._objective_table.verticalHeader().setSectionResizeMode(
+        table.verticalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
-        self._objective_table.horizontalHeader().setSectionResizeMode(
+        table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
         # The cells' checkboxes draw on top of the values: the
@@ -2874,66 +3122,139 @@ class MainWindow(QMainWindow):
         # viewport's event filter turns a left press on a
         # selectable cell into a toggle of its term (the window
         # stores the checked terms and the model repaints them).
-        self._objective_table.setItemDelegate(
-            ObjectiveSelectionDelegate(self._objective_table)
+        table.setItemDelegate(ObjectiveSelectionDelegate(table))
+        selection_filter: ObjectiveSelectionFilter = ObjectiveSelectionFilter(
+            table, self
         )
-        self._objective_selection_filter: ObjectiveSelectionFilter = (
-            ObjectiveSelectionFilter(self._objective_table, self)
-        )
-        self._objective_table.viewport().installEventFilter(
-            self._objective_selection_filter
-        )
-        self._objective_selection_filter.toggled.connect(
-            self._on_objective_toggled
-        )
+        table.viewport().installEventFilter(selection_filter)
+        selection_filter.toggled.connect(self._on_objective_toggled)
+        return table
 
-        self._objective_heading: QLabel = QLabel("<b>Objective functions</b>")
-        self._objective_heading.setToolTip(METRIC_NOTES)
-
-        layout: QVBoxLayout = QVBoxLayout()
-        layout.setContentsMargins(*OBJECTIVE_PANEL_MARGINS)
-        layout.setSpacing(OBJECTIVE_PANEL_SPACING)
-        layout.addWidget(self._objective_heading)
-        layout.addWidget(self._objective_table)
-        self._objective_panel: QWidget = QWidget(self)
-        self._objective_panel.setLayout(layout)
-
-    def _fit_objective_panel(self) -> None:
+    def _objective_table_block(self, table: QTableView) -> tuple[int, int]:
         """
-        Fix the objective panel's size to fit its heading and table.
+        One objective table's rendered block size.
 
-        The panel is the only lower-row widget without stretch, so
-        its size drives the row's width: sizing it exactly to its
-        contents (plus the panel's margins) keeps the window's
-        width from growing with the table, and leaves the rest of
-        the row to the stretching parameter panel.  The size is the
-        table's own measurements run through `objective_panel_size`:
-        the section sizes the view actually renders (the wider of
-        the header text and the cell content, recomputed here since
-        both headers are in `ResizeToContents` mode — a header-text-
-        only measurement would clip any column or row whose cells
-        are wider) plus both headers' own size hints and the frame
-        width, so the scrollbars (held off) never have work to do.
+        The size is the table's own measurements: the section sizes
+        the view actually renders (the wider of the header text and
+        the cell content, recomputed here since both headers are in
+        `ResizeToContents` mode — a header-text-only measurement
+        would clip any column or row whose cells are wider) plus
+        both headers' own size hints and the frame width, so the
+        scrollbars (held off) never have work to do.
+
+        Args:
+            table: The objective table view to measure.
+
+        Returns:
+            The table's (width, height).
         """
-        table = self._objective_table
+        model: ObjectiveTableModel | None = None
+        raw_model: object = table.model()
+        if isinstance(raw_model, ObjectiveTableModel):
+            model = raw_model
         # Re-resizing is the view's own measurement of what it will
         # render; it is a no-op on the headers' sections while the
         # model is still empty (the build-time call site).
         table.horizontalHeader().resizeSections()
         table.verticalHeader().resizeSections()
+        columns: int = model.columnCount() if model is not None else 0
+        rows: int = model.rowCount() if model is not None else 0
+        width: int = table.verticalHeader().sizeHint().width()
+        width += 2 * table.frameWidth()
+        width += sum(
+            table.horizontalHeader().sectionSize(c) for c in range(columns)
+        )
+        height: int = table.horizontalHeader().sizeHint().height()
+        height += 2 * table.frameWidth()
+        height += sum(table.verticalHeader().sectionSize(r) for r in range(rows))
+        return (width, height)
+
+    def _objective_section_block(
+        self,
+        table: QTableView,
+        weights_panel: QWidget,
+    ) -> tuple[int, int]:
+        """
+        One objective section's rendered block size: its table, with
+        its weights beside it.
+
+        The section is one row of the panel's stack, so its width is
+        the table's own measured width plus the gap and the weights
+        panel's size hint, and its height is whichever of the two is
+        taller.  A weights panel with no selectable term is hidden and
+        contributes nothing, leaving the section exactly its table:
+        the same collapse `_fit_objective_panel` mirrors for hidden
+        blocks.
+
+        Args:
+            table: The section's objective table.
+            weights_panel: The section's weights panel.
+
+        Returns:
+            The section's (width, height).
+        """
+        table_width: int
+        table_height: int
+        table_width, table_height = self._objective_table_block(table)
+        if weights_panel.isHidden():
+            return (table_width, table_height)
+        weights_hint: QSize = weights_panel.sizeHint()
+        return (
+            table_width + OBJECTIVE_WEIGHTS_SPACING + weights_hint.width(),
+            max(table_height, weights_hint.height()),
+        )
+
+    def _fit_objective_panel(self) -> None:
+        """
+        Fix the objective panel's size to fit its visible blocks.
+
+        The panel is the only lower-row widget without stretch, so its
+        size drives the row's width: sizing it exactly to its contents
+        (plus the panel's margins) keeps the window's width from
+        growing with the tables, and leaves the rest of the row to the
+        stretching parameter panel.  Each visible block — a heading, a
+        section row (one objective table with its weights beside it) —
+        contributes its own measurement to `objective_panel_size`; a
+        hidden block (a load section with no columns, an empty weights
+        grid) contributes nothing, matching the layout's own collapse
+        of hidden widgets and their spacing.
+        """
+        has_load: bool = self._load_objective_model.columnCount() > 0
+        # An empty load table (no measured streamflow, or a
+        # hydrology-only run) hides its whole section: a layout skips
+        # hidden widgets and the spacing between them, which is what
+        # the block list below mirrors.
+        self._load_objective_heading.setVisible(has_load)
+        self._load_objective_row.setVisible(has_load)
+        blocks: list[tuple[int, int]] = [
+            (
+                self._objective_heading.sizeHint().width(),
+                self._objective_heading.sizeHint().height(),
+            ),
+            self._objective_section_block(
+                self._objective_table,
+                self._objective_weights_panel,
+            ),
+        ]
+        if has_load:
+            blocks.append(
+                (
+                    self._load_objective_heading.sizeHint().width(),
+                    self._load_objective_heading.sizeHint().height(),
+                )
+            )
+            blocks.append(
+                self._objective_section_block(
+                    self._load_objective_table,
+                    self._load_objective_weights_panel,
+                )
+            )
+        # Likewise a grid with no selectable term hides its panel, so
+        # the panel's own visibility is what the section's block
+        # mirrors (`QGridLayout` never shrinks its row count, so
+        # counting rows would keep a collapsed grid in the size).
         width, height = objective_panel_size(
-            self._objective_heading.sizeHint(),
-            [
-                table.horizontalHeader().sectionSize(c)
-                for c in range(self._objective_model.columnCount())
-            ],
-            [
-                table.verticalHeader().sectionSize(r)
-                for r in range(self._objective_model.rowCount())
-            ],
-            table.verticalHeader().sizeHint().width(),
-            table.horizontalHeader().sizeHint().height(),
-            table.frameWidth(),
+            blocks,
             OBJECTIVE_PANEL_MARGINS,
             OBJECTIVE_PANEL_SPACING,
         )
@@ -3102,6 +3423,7 @@ class MainWindow(QMainWindow):
             if saved.objective_terms is not None
             else None
         )
+        self._objective_weights = dict(saved.objective_weights)
         # The dock layout must be pending before the shared apply:
         # that apply refreshes the results, and the refresh builds the
         # figure docks — the hook that applies the layout runs there.
@@ -3228,14 +3550,14 @@ class MainWindow(QMainWindow):
         """
         Sync the calibrate action with the run mode and the job state.
 
-        Calibration optimizes only the hydrology model, so the action
-        is available only in hydrology-only mode and only when no job
-        is in flight.
+        Calibration optimizes the parameters the current mode's model
+        uses — the hydrology parameters in hydrology-only mode, the
+        joint hydrology and reactive-transport parameters in full
+        mode — so the action is available in either mode and only
+        when no job is in flight.
         """
         busy: bool = self._worker is not None and self._worker.isRunning()
-        self._calibrate_action.setEnabled(
-            not busy and self._current_mode() == MODE_HYDRO
-        )
+        self._calibrate_action.setEnabled(not busy)
 
     def _maybe_start_run(self) -> None:
         """
@@ -3333,6 +3655,7 @@ class MainWindow(QMainWindow):
         up when auto-run is off.
         """
         self._worker = None
+        self._hide_calibration_controls()
         if not self._pending_run_after_worker:
             return
         self._pending_run_after_worker = False
@@ -3637,7 +3960,8 @@ class MainWindow(QMainWindow):
 
         The search's objectives are the cells of the objective
         table the user checked (any combination of its KGE, LogKGE,
-        NSE, and LogNSE values); nothing checked means every
+        NSE, and LogNSE values), each at its weight-spin box's
+        coefficient; nothing checked means every
         selectable cell.  A job already in flight takes precedence:
         a click during a job's run is ignored silently, since a job
         cannot be interrupted and the search itself reports the
@@ -3662,22 +3986,25 @@ class MainWindow(QMainWindow):
             term: The pressed cell's term, ``"target: metric"``.
         """
         if not self._objective_model.is_selectable(term):
-            return
+            if not self._load_objective_model.is_selectable(term):
+                return
         if self._objective_terms is None:
             terms: frozenset[str] = frozenset({term})
         else:
             terms = self._objective_terms ^ {term}
         self._objective_terms = terms
         self._objective_model.set_selected(terms)
+        self._load_objective_model.set_selected(terms)
 
     def _selectable_objective_terms(self) -> frozenset[str]:
         """
         The objective terms the line search can search now.
 
-        The selectable cells of the current objective table (a
-        searchable metric with a finite value), narrowed to the run
-        mode: a hydro run models streamflow only, so only the
-        streamflow terms are selectable in hydro mode.
+        The selectable cells of the current objective and load
+        tables (a searchable metric with a finite value), narrowed
+        to the run mode: a hydro run models streamflow only, so
+        only the streamflow terms are selectable in hydro mode (the
+        load table is empty in that mode anyway).
 
         Returns:
             The selectable terms, as ``"target: metric"`` labels.
@@ -3686,25 +4013,42 @@ class MainWindow(QMainWindow):
             "Streamflow:" if self._current_mode() == MODE_HYDRO else ""
         )
         terms: set[str] = set()
-        for row in range(self._objective_model.rowCount()):
-            for column in range(self._objective_model.columnCount()):
-                index: QModelIndex = self._objective_model.index(row, column)
-                term: str = self._objective_model.term_at(index)
-                if term.startswith(prefix) and self._objective_model.is_selectable(
-                    term
-                ):
-                    terms.add(term)
+        for model in (self._objective_model, self._load_objective_model):
+            for row in range(model.rowCount()):
+                for column in range(model.columnCount()):
+                    index: QModelIndex = model.index(row, column)
+                    term: str = model.term_at(index)
+                    if term.startswith(prefix) and model.is_selectable(term):
+                        terms.add(term)
         return frozenset(terms)
+
+    def _fallback_objective_terms(self) -> frozenset[str]:
+        """
+        The objective terms searched when nothing is checked.
+
+        The selectable terms minus the load terms: a mass-flux
+        objective is opt-in (its checkbox must be checked), so an
+        unset selection searches the streamflow and concentration
+        cells exactly as before load objectives existed.
+
+        Returns:
+            The fallback terms, as ``"target: metric"`` labels.
+        """
+        return frozenset(
+            term
+            for term in self._selectable_objective_terms()
+            if not term.split(": ", 1)[0].endswith(" load")
+        )
 
     def _sync_objective_selection(self, selectable: frozenset[str]) -> None:
         """
         Keep the checked terms a subset of the selectable ones.
 
         An explicit selection is intersected with the terms
-        selectable now, so a term that leaves the table (a mode
+        selectable now, so a term that leaves the tables (a mode
         switch) or loses its finite value (a new run's results)
-        drops out of it, while an unset selection stays unset; the
-        model's checkboxes repaint either way.
+        drops out of it, while an unset selection stays unset; both
+        models' checkboxes repaint either way.
 
         Args:
             selectable: The objective terms selectable now.
@@ -3712,14 +4056,154 @@ class MainWindow(QMainWindow):
         if self._objective_terms is not None:
             self._objective_terms &= selectable
         self._objective_model.set_selected(self._objective_terms)
+        self._load_objective_model.set_selected(self._objective_terms)
+
+    def _objective_weight(self, term: str) -> float:
+        """
+        One objective term's coefficient in the objective sum.
+
+        Args:
+            term: The term, ``"target: metric"``.
+
+        Returns:
+            The term's spin-box weight, or 1.0 when its box was
+            never touched.
+        """
+        return self._objective_weights.get(term, 1.0)
+
+    def _rebuild_objective_weights(self) -> None:
+        """
+        Rebuild both objective weights grids to the selectable terms.
+
+        Each grid mirrors the objective table beside it: a row per
+        metric that table reports with a selectable term, one column
+        per target that has one, a row of target labels over them and a
+        column of metric labels beside them, so every spin box sits at
+        the same (metric, target) crossing as the value it weights.
+        Each box holds its term's coefficient (restored from the stored
+        weights, default 1.0).  The grids are rebuilt whenever a
+        table's contents change; a grid with no spin box hides its
+        panel and heading, and the panel refits to the blocks that are
+        visible.
+        """
+        selectable: frozenset[str] = self._selectable_objective_terms()
+        for model, heading, panel, grid in (
+            (
+                self._objective_model,
+                self._objective_weights_heading,
+                self._objective_weights_panel,
+                self._objective_weights_grid,
+            ),
+            (
+                self._load_objective_model,
+                self._load_objective_weights_heading,
+                self._load_objective_weights_panel,
+                self._load_objective_weights_grid,
+            ),
+        ):
+            self._rebuild_objective_weights_grid(
+                model,
+                heading,
+                panel,
+                grid,
+                selectable,
+            )
+        self._fit_objective_panel()
+
+    def _rebuild_objective_weights_grid(
+        self,
+        model: ObjectiveTableModel,
+        heading: QLabel,
+        panel: QWidget,
+        grid: QGridLayout,
+        selectable: frozenset[str],
+    ) -> None:
+        """
+        Refill one objective weights grid from one objective table.
+
+        Only the metrics and targets that actually have a selectable
+        term get a row or a column of the grid, so the section is never
+        wider or taller than the weights it can hold: the metrics the
+        line search cannot optimize (the bias and correlation metrics)
+        and a target whose cells are all missing contribute nothing.
+
+        Args:
+            model: The objective table whose rows (metrics) and columns
+                (targets) the grid mirrors.
+            heading: The section's weights heading.
+            panel: The panel the grid is laid out in, whose visibility
+                the section's fit follows.
+            grid: The grid to refill, emptied first.
+            selectable: The objective terms selectable now, which is
+                what picks the grid's rows and columns.
+        """
+        while grid.count() > 0:
+            item = grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        terms: list[tuple[int, int, str]] = [
+            (row, column, term)
+            for row in range(model.rowCount())
+            for column in range(model.columnCount())
+            if (term := model.term_at(model.index(row, column))) in selectable
+        ]
+        rows: list[int] = sorted({row for row, _, _ in terms})
+        columns: list[int] = sorted({column for _, column, _ in terms})
+        row_positions: dict[int, int] = {
+            row: offset + 1 for offset, row in enumerate(rows)
+        }
+        column_positions: dict[int, int] = {
+            column: offset + 1 for offset, column in enumerate(columns)
+        }
+        for column, position in column_positions.items():
+            target: str = str(model.headerData(column, Qt.Orientation.Horizontal))
+            target_label: QLabel = QLabel(target, panel)
+            target_font: QFont = QFont(target_label.font())
+            target_font.setBold(True)
+            target_label.setFont(target_font)
+            grid.addWidget(target_label, 0, position)
+        for row, position in row_positions.items():
+            metric: str = str(model.headerData(row, Qt.Orientation.Vertical))
+            grid.addWidget(QLabel(metric, panel), position, 0)
+        for row, column, term in terms:
+            spin: QDoubleSpinBox = QDoubleSpinBox(panel)
+            spin.setRange(0.0, 100.0)
+            spin.setDecimals(2)
+            spin.setSingleStep(1.0)
+            spin.setValue(self._objective_weights.get(term, 1.0))
+            spin.setToolTip(f"{term}: weight in the objective sum")
+            spin.valueChanged.connect(
+                lambda value, term=term: self._on_objective_weight_changed(
+                    term, float(value)
+                )
+            )
+            grid.addWidget(
+                spin,
+                row_positions[row],
+                column_positions[column],
+            )
+        has_weights: bool = bool(terms)
+        panel.setVisible(has_weights)
+        heading.setVisible(has_weights)
+
+    def _on_objective_weight_changed(self, term: str, value: float) -> None:
+        """
+        Record a weights-grid spin box's new coefficient for its term.
+
+        Args:
+            term: The row's term, ``"target: metric"``.
+            value: The spin box's new value.
+        """
+        self._objective_weights[term] = value
 
     def _start_line_search(self, terms: frozenset[str]) -> None:
         """
-        Start a line search of the selected objectives'
-        equal-weighted sum.
+        Start a line search of the selected objectives' weighted
+        sum.
 
-        The search follows the steepest ascent of the sum of the
-        selected objective terms from the current parameters: when
+        The search follows the steepest ascent of the weighted sum
+        of the selected objective terms from the current parameters: when
         a gradient job has already finished at these parameters (in
         the same mode, with the same free parameters) and its table
         reports every selected term, its matrix supplies the
@@ -3744,16 +4228,19 @@ class MainWindow(QMainWindow):
         unchanged, and says so in the status line.
 
         The search's objectives are the checked cells of the
-        objective table; an unset selection (nothing checked)
-        searches every selectable cell.  The run indicators show
-        the job's progress like a model run's; a job cannot be
+        objective and load tables; an unset selection (nothing
+        checked) searches every selectable cell except the load
+        cells, which are opt-in.  Each searched term
+        weighs its spin box's coefficient in the sum (1.0 for a term
+        whose box was never touched).  The run indicators show the
+        job's progress like a model run's; a job cannot be
         interrupted.
 
         The refusals, in order: a job already in flight (a model
         run or a gradient job) takes precedence and is reported
-        with a message, since a job cannot be interrupted; an
-        empty table has no values to search yet; no selectable
-        term is checked; no free parameter to search.
+        with a message, since a job cannot be interrupted; no table
+        has values to search yet; no selectable term is checked; no
+        free parameter to search.
         """
         if self._worker is not None and self._worker.isRunning():
             self._status(
@@ -3761,23 +4248,25 @@ class MainWindow(QMainWindow):
                 "so the line search was not started."
             )
             return
-        table: pd.DataFrame = self._objective_model._table
-        if table.empty:
+        main_table: pd.DataFrame = self._objective_model._table
+        load_table: pd.DataFrame = self._load_objective_model._table
+        if main_table.empty and load_table.empty:
             self._status(
                 "No objective values to search yet: run the model first."
             )
             return
-        # An unset selection searches every selectable term; a set
-        # one searches exactly the checked terms.
+        # An unset selection searches every selectable non-load
+        # term (a load objective is opt-in); a set one searches
+        # exactly the checked terms.
         effective: frozenset[str] = (
             terms
             if self._objective_terms is not None
-            else self._selectable_objective_terms()
+            else self._fallback_objective_terms()
         )
         if not effective:
             self._status(
                 "No objectives are selected: check at least one cell of "
-                "the objective table."
+                "the objective tables."
             )
             return
         x: np.ndarray = self._current_x()
@@ -3788,10 +4277,15 @@ class MainWindow(QMainWindow):
         if not steps:
             self._status("No free parameters to search.")
             return
-        # The selected terms in the objective table's row order —
-        # the order the worker evaluates and reports them in.
+        # The selected terms in the objective tables' order — the
+        # order the worker evaluates and reports them in (metric
+        # outer, target inner, the load table's targets last).  Each
+        # table contributes its own cells once: an empty table still
+        # carries the metric rows, so its rows are only read with its
+        # own columns.
         terms_list: list[str] = [
             f"{target}: {metric}"
+            for table in (main_table, load_table)
             for metric in table.index
             for target in table.columns
             if f"{target}: {metric}" in effective
@@ -3806,7 +4300,8 @@ class MainWindow(QMainWindow):
         ):
             try:
                 rows: list[np.ndarray] = [
-                    snapshot.table.loc[term].to_numpy(dtype=np.float64)
+                    self._objective_weight(term)
+                    * snapshot.table.loc[term].to_numpy(dtype=np.float64)
                     for term in terms_list
                 ]
                 direction = expand_direction(
@@ -3852,6 +4347,7 @@ class MainWindow(QMainWindow):
             self._input_data.spec.key,
             self._input_data.network,
             self._column_map,
+            dict(self._objective_weights),
             self._input_data.simulation,
             self,
         )
@@ -4049,12 +4545,16 @@ class MainWindow(QMainWindow):
         """
         Ask for the calibration's options and start the job.
 
-        The job optimizes the free hydrology parameters against the
-        checked objective terms (every selectable term when none is
-        checked).  It refuses, with a message, when a job is already
-        in flight, when the window is not in hydrology-only mode,
-        when the table has no values yet, when no term is
-        selectable, or when no hydrology parameter is free.
+        In hydrology-only mode the job optimizes the free hydrology
+        parameters; in full mode it optimizes the whole parameter
+        vector the panel shows, hydrology and reactive transport
+        together.  Either job optimizes the checked objective terms
+        (every selectable term except the opt-in load terms when
+        none is checked), each term weighted by its spin box's
+        coefficient.  It refuses, with a message,
+        when a job is already in flight, when neither table has
+        values yet, when no term is selectable, or when no parameter
+        of the current mode is free.
         """
         if self._worker is not None and self._worker.isRunning():
             self._status(
@@ -4062,14 +4562,9 @@ class MainWindow(QMainWindow):
                 "so the calibration was not started."
             )
             return
-        if self._current_mode() != MODE_HYDRO:
-            self._status(
-                "Calibration optimizes the hydrology model only; "
-                "switch the toolbar's *Hydrology only* toggle on."
-            )
-            return
-        table: pd.DataFrame = self._objective_model._table
-        if table.empty:
+        main_table: pd.DataFrame = self._objective_model._table
+        load_table: pd.DataFrame = self._load_objective_model._table
+        if main_table.empty and load_table.empty:
             self._status(
                 "No objective values to calibrate against yet: run the "
                 "model first."
@@ -4078,10 +4573,14 @@ class MainWindow(QMainWindow):
         effective: frozenset[str] = (
             self._objective_terms
             if self._objective_terms is not None
-            else self._selectable_objective_terms()
+            else self._fallback_objective_terms()
         )
+        # The checked terms, in each table's own row-major order (an
+        # empty table carries the metric rows but no columns, so its
+        # rows pair only with its own columns).
         terms: list[str] = [
             f"{target}: {metric}"
+            for table in (main_table, load_table)
             for metric in table.index
             for target in table.columns
             if f"{target}: {metric}" in effective
@@ -4089,12 +4588,30 @@ class MainWindow(QMainWindow):
         if not terms:
             self._status(
                 "No objectives are selected: check at least one cell of "
-                "the objective table."
+                "the objective tables."
             )
             return
         bounds: dict[str, tuple[float, float]] = (
             self._param_panel.current_bounds()
         )
+        if self._current_mode() == MODE_HYDRO:
+            self._start_hydrology_calibration(bounds, terms)
+        else:
+            self._start_full_calibration(bounds, terms)
+
+    def _start_hydrology_calibration(
+        self,
+        bounds: dict[str, tuple[float, float]],
+        terms: list[str],
+    ) -> None:
+        """
+        Ask for the hydrology calibration's options and start it.
+
+        Args:
+            bounds: The current bounds of every parameter.
+            terms: The objective terms to optimize, as
+                ``"target: metric"`` labels.
+        """
         num_hydro: int = (
             self._input_data.spec.model_class.get_num_hydro_parameters()
         )
@@ -4113,6 +4630,32 @@ class MainWindow(QMainWindow):
         if settings is None:
             return
         self._start_calibration(settings, terms)
+
+    def _start_full_calibration(
+        self,
+        bounds: dict[str, tuple[float, float]],
+        terms: list[str],
+    ) -> None:
+        """
+        Ask for the full-mode calibration's options and start it.
+
+        Args:
+            bounds: The current bounds of every parameter.
+            terms: The objective terms to optimize, as
+                ``"target: metric"`` labels.
+        """
+        if not any(high > low for low, high in bounds.values()):
+            self._status(
+                "No parameters to calibrate: give at least one parameter "
+                "cell a range."
+            )
+            return
+        settings: RtCalibrationSettings | None = ask_rt_calibration_settings(
+            self, bounds
+        )
+        if settings is None:
+            return
+        self._start_rt_calibration(settings, terms)
 
     def _start_calibration(
         self,
@@ -4142,6 +4685,7 @@ class MainWindow(QMainWindow):
         self._gradients_action.setEnabled(False)
         self._line_search_action.setEnabled(False)
         self._calibrate_action.setEnabled(False)
+        self._hide_calibration_controls()
         self._status("Calibrating the hydrology model…")
 
         worker: CalibrationWorker = CalibrationWorker(
@@ -4151,6 +4695,7 @@ class MainWindow(QMainWindow):
             terms,
             settings,
             self._input_data.spec.key,
+            dict(self._objective_weights),
             self,
         )
         worker.progress_line.connect(self._on_calibration_progress_line)
@@ -4162,10 +4707,169 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.start()
         worker.start()
 
+    def _start_rt_calibration(
+        self,
+        settings: RtCalibrationSettings,
+        terms: list[str],
+    ) -> None:
+        """
+        Start the full-mode calibration worker and show its progress.
+
+        The bar counts generations, because a generation is the unit of
+        work the job stops at: a pause, and *Finish now*, both land at a
+        generation boundary.  The strip's pause and finish controls are
+        shown for the whole job.
+
+        Args:
+            settings: The optimizer options the user entered.
+            terms: The objective terms to optimize, as
+                ``"target: metric"`` labels.
+        """
+        x: np.ndarray = self._current_x()
+        bounds: dict[str, tuple[float, float]] = (
+            self._param_panel.current_bounds()
+        )
+        self._run_started_at = time.perf_counter()
+        self._progress_strip.show()
+        self._progress_bar.setRange(0, settings.generations)
+        self._progress_bar.setTextVisible(True)
+        self._progress_bar.setValue(0)
+        self._job_spinner.set_spinning(True)
+        self._run_action.setEnabled(False)
+        self._save_action.setEnabled(False)
+        self._gradients_action.setEnabled(False)
+        self._line_search_action.setEnabled(False)
+        self._calibrate_action.setEnabled(False)
+        self._show_calibration_controls()
+        self._status(
+            "Calibrating the hydrology and reactive-transport parameters…"
+        )
+
+        worker: RtCalibrationWorker = RtCalibrationWorker(
+            x,
+            self._input_data,
+            bounds,
+            terms,
+            settings,
+            self._data_path or str(DEFAULT_CSV_PATH),
+            self._column_map,
+            self._input_data.spec.key,
+            dict(self._objective_weights),
+            self,
+        )
+        worker.progress_line.connect(self._on_calibration_progress_line)
+        worker.progress_step.connect(self._on_progress_step)
+        worker.paused_changed.connect(self._on_calibration_paused)
+        worker.finished_calibration.connect(self._on_finished_calibration)
+        worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._worker = worker
+        self._elapsed_timer.start()
+        worker.start()
+
     def _on_calibration_progress_line(self, line: str) -> None:
         """Show the calibration's latest progress line in the status bar."""
         if line:
             self._status(f"Calibration in progress — {line}")
+
+    def _rt_calibration_worker(self) -> RtCalibrationWorker | None:
+        """
+        The pausable full-mode calibration job in flight, or None.
+
+        Returns:
+            The `RtCalibrationWorker` the window is waiting on, or None
+            when the job in flight (if any) is another kind of job.
+        """
+        worker: RtCalibrationWorker | None = (
+            self._worker if isinstance(self._worker, RtCalibrationWorker) else None
+        )
+        return worker
+
+    def _show_calibration_controls(self) -> None:
+        """Show the pause-and-finish controls of a pausable calibration."""
+        self._calibration_finish_requested = False
+        self._pause_calibration_button.setText("Pause calibration")
+        self._pause_calibration_button.setEnabled(True)
+        self._finish_calibration_button.setEnabled(True)
+        self._pause_calibration_button.show()
+        self._finish_calibration_button.show()
+
+    def _hide_calibration_controls(self) -> None:
+        """Hide the pause-and-finish controls: no pausable job is in flight."""
+        self._pause_calibration_button.hide()
+        self._finish_calibration_button.hide()
+
+    def _on_pause_calibration_clicked(self) -> None:
+        """
+        Pause the calibration in flight, or resume it when it is paused.
+
+        The job looks at the request only between generations, so the
+        generation under way always finishes first; the button is
+        disabled until the job reports that it has stopped, which is
+        when it becomes the *Resume calibration* button.
+        """
+        worker: RtCalibrationWorker | None = self._rt_calibration_worker()
+        if worker is None:
+            return
+        if worker.is_paused():
+            worker.resume()
+            self._status("Calibration resumed: evolving the next generation…")
+        else:
+            worker.request_pause()
+            self._pause_calibration_button.setEnabled(False)
+            self._status(
+                "Pausing the calibration after the generation it is running "
+                "now…"
+            )
+
+    def _on_finish_calibration_clicked(self) -> None:
+        """
+        End the calibration in flight at its next generation boundary.
+
+        The best parameters found so far become the job's result.  Both
+        controls are disabled once the finish has been asked for: the
+        job cannot be resumed after it.
+        """
+        worker: RtCalibrationWorker | None = self._rt_calibration_worker()
+        if worker is None:
+            return
+        worker.finish_now()
+        self._calibration_finish_requested = True
+        self._pause_calibration_button.setEnabled(False)
+        self._finish_calibration_button.setEnabled(False)
+        self._status(
+            "Finishing the calibration after the generation it is running "
+            "now…"
+        )
+
+    def _on_calibration_paused(self, paused: bool) -> None:
+        """
+        Reflect a calibration job's paused state in the strip's button.
+
+        The button becomes the resume control while the job waits at a
+        generation boundary, and the pause control again while it evolves.
+        After a *Finish now* click both stays disabled: the job is heading
+        for its next boundary and cannot be resumed after it, so offering
+        *Resume calibration* then would be misleading.
+
+        Args:
+            paused: Whether the job has stopped at a generation
+                boundary and is waiting to be resumed.
+        """
+        if self._calibration_finish_requested:
+            return
+        self._pause_calibration_button.setEnabled(True)
+        self._pause_calibration_button.setText(
+            "Resume calibration" if paused else "Pause calibration"
+        )
+        self._pause_calibration_button.setToolTip(
+            "Let the paused calibration evolve its next generation."
+            if paused
+            else (
+                "Stop the calibration after the generation it is running "
+                "now, and resume from exactly that point."
+            )
+        )
 
     def _on_finished_calibration(self, payload: object) -> None:
         """
@@ -4184,6 +4888,7 @@ class MainWindow(QMainWindow):
         self._progress_bar.setRange(0, 0)
         self._progress_bar.setTextVisible(False)
         self._progress_bar.setValue(0)
+        self._hide_calibration_controls()
         self._gradients_action.setEnabled(True)
         self._line_search_action.setEnabled(True)
 
@@ -4219,7 +4924,7 @@ class MainWindow(QMainWindow):
         self._param_panel.restore_state(best_values, bounds)
         self._results = outcome.results
         self._last_run_x = outcome.x_best
-        self._last_run_mode = MODE_HYDRO
+        self._last_run_mode = outcome.mode
         self._refresh_from_results()
         saved: Path | None = self._on_save_run()
         saved_text: str = (
@@ -4535,9 +5240,9 @@ class MainWindow(QMainWindow):
         selection replaces the panel's checkbox state (the panel
         methods emit no signals, so the restore triggers no
         re-run).  The window marks the entry's results as the last
-        run's, in the entry's mode, so *Save run* is immediately
-        available and the run button stays disabled until a
-        parameter changes.
+        run's, in the entry's mode, so *Save run* and *Calibrate*
+        are immediately available and the run button stays disabled
+        until a parameter changes.
 
         Args:
             values: The entry's parameter values, by key.
@@ -4570,8 +5275,12 @@ class MainWindow(QMainWindow):
         self._last_run_mode = mode
         self._save_action.setEnabled(True)
         # The restored results correspond to the restored parameters,
-        # so there is nothing for a manual run to do yet.
+        # so there is nothing for a manual run to do yet; calibration
+        # is idle and available in the restored mode from the start
+        # (the mode checkbox's signal was blocked above, so the mode
+        # change itself never re-synced it).
         self._update_run_action()
+        self._update_calibrate_action()
         self._refresh_from_results()
 
     # ==== Parameter panel ==== #
@@ -4609,6 +5318,11 @@ class MainWindow(QMainWindow):
         self._update_run_action()
         self._update_calibrate_action()
         self._sync_objective_selection(self._selectable_objective_terms())
+        # The mode changes which terms are selectable (a hydro mode
+        # keeps only the streamflow terms), so the weights grid's
+        # rows follow it; the stored weights of the terms that left
+        # stay stored for when they return.
+        self._rebuild_objective_weights()
         if self._auto_run_action.isChecked():
             self._debounce_timer.start()
 
@@ -4696,7 +5410,8 @@ class MainWindow(QMainWindow):
         self._line_search_state = None
         self._figure_panel.set_figures([])
         self._objective_model.set_table(pd.DataFrame())
-        self._fit_objective_panel()
+        self._load_objective_model.set_table(pd.DataFrame())
+        self._rebuild_objective_weights()
         self._saved_run_cache.clear()
         self._history_items = [
             HistoryItem(
@@ -4886,7 +5601,8 @@ class MainWindow(QMainWindow):
         self._line_search_state = None
         self._figure_panel.set_figures([])
         self._objective_model.set_table(pd.DataFrame())
-        self._fit_objective_panel()
+        self._load_objective_model.set_table(pd.DataFrame())
+        self._rebuild_objective_weights()
         self._saved_run_cache.clear()
         self._history_items = [
             HistoryItem(
@@ -4967,7 +5683,8 @@ class MainWindow(QMainWindow):
         self._line_search_state = None
         self._figure_panel.set_figures([])
         self._objective_model.set_table(pd.DataFrame())
-        self._fit_objective_panel()
+        self._load_objective_model.set_table(pd.DataFrame())
+        self._rebuild_objective_weights()
         self._saved_run_cache.clear()
         self._history_items = []
         self._sync_history_combo()
@@ -5312,6 +6029,7 @@ class MainWindow(QMainWindow):
                 if self._objective_terms is not None
                 else None
             ),
+            objective_weights=dict(self._objective_weights),
             model_key=self._input_data.spec.key,
             network_fingerprint=fingerprint_network(self._network),
             column_map=self._column_map,
@@ -5424,6 +6142,7 @@ class MainWindow(QMainWindow):
             table: pd.DataFrame = build_objective_table(
                 hydro.objective_functions, None
             )
+            load_table: pd.DataFrame = build_load_objective_table(None)
         else:
             rt_sim: pd.DataFrame = rt.simulation
             river_concentrations: Figure = (
@@ -5488,6 +6207,7 @@ class MainWindow(QMainWindow):
             table = build_objective_table(
                 hydro.objective_functions, rt.objective_functions
             )
+            load_table = build_load_objective_table(rt.objective_functions)
 
         # The last finished gradient job's matrix rides along as an
         # extra page, so it stays on screen across runs, mode
@@ -5516,7 +6236,7 @@ class MainWindow(QMainWindow):
             else:
                 note = (
                     f"Steepest ascent of {len(search.terms)} "
-                    f"equal-weighted objectives "
+                    f"weighted objectives "
                     f"({', '.join(search.terms)}), "
                     f"{len(search.profile)} points within the current "
                     f"bounds; saved to {search.csv_path}."
@@ -5535,14 +6255,16 @@ class MainWindow(QMainWindow):
         # `_on_figure_docks_rebuilt`.
         self._on_figure_docks_rebuilt()
         self._objective_model.set_table(table)
-        # The new table's selectable cells define what the line
+        self._load_objective_model.set_table(load_table)
+        # The new tables' selectable cells define what the line
         # search can search: keep the checked terms a subset of
         # them (a term that lost its finite value drops out) and
         # repaint the checkboxes.
         self._sync_objective_selection(self._selectable_objective_terms())
-        # The objective panel is fixed in size; re-fit it after the
-        # table's contents (and thus its size hint) changed.
-        self._fit_objective_panel()
+        # The weights grid follows the new tables' selectable terms,
+        # and the panel re-fits to the blocks that end up visible
+        # (the rebuild's own tail).
+        self._rebuild_objective_weights()
 
     def _on_figure_docks_rebuilt(self) -> None:
         """
@@ -5563,16 +6285,26 @@ class MainWindow(QMainWindow):
         (Qt matches the blob's dock entries to the docks'
         objectNames — decision 3 of the dock-panels design is what
         makes them findable), reproducing the saved relative sizes;
-        a failed restore falls through to the default sizing.  The
-        `resizeDocks` request sizes the dock *area* (dock plus tab
-        bar), and a request below the docks' minimum height is
-        clamped up to it.
+        a failed restore falls through to the default sizing.  After
+        a successful one the panel re-syncs the docks' open state
+        with the *View* toggles, because the blob also replays the
+        saved session's hidden flags and could otherwise open the
+        window on an invisible figure strip.  The `resizeDocks`
+        request sizes the dock *area* (dock plus tab bar), and a
+        request below the docks' minimum height is clamped up to it.
         """
         if self._dock_layout_applied or not self._figure_panel.docks():
             return
         if self._pending_dock_state is not None:
             if self.restoreState(self._pending_dock_state):
                 self._dock_layout_applied = True
+                # The blob replays the saved session's hidden flags
+                # onto the fresh docks; the *View* toggles are what
+                # survives a save/restore, so the docks follow them
+                # (see `FigurePanel.sync_dock_visibility`) — a
+                # restored layout never opens the window on an empty
+                # figure strip.
+                self._figure_panel.sync_dock_visibility()
             self._pending_dock_state = None
         if not self._dock_layout_applied:
             self.resizeDocks(
@@ -5594,14 +6326,17 @@ class MainWindow(QMainWindow):
         (`dockWidgetArea` still reports its area), so no
         `addDockWidget` call is needed — calling it on docks the
         layout already owns splits the tab group into two and leaves
-        a stray tab bar.  Docks the user closed stay closed: the
-        *View* menu's toggles keep reporting them, and the raised
-        dock is the first dock still open.  An empty panel is a
-        no-op.
+        a stray tab bar.  The panel first re-syncs the docks' open
+        state with the *View* toggles, which is what makes a strip a
+        restored layout left closed come back open: docks the user
+        closed (toggles unchecked) stay closed — the toggles decide
+        what "open" means — and the raised dock is the first dock
+        still open.  An empty panel is a no-op.
         """
         docks: list[FigureDock] = self._figure_panel.docks()
         if not docks:
             return
+        self._figure_panel.sync_dock_visibility()
         for dock in docks:
             dock.setFloating(False)
         for tabbed in range(1, len(docks)):
@@ -5688,18 +6423,22 @@ class MainWindow(QMainWindow):
         """
         Close the window, waiting for a job in flight to finish.
 
-        Jobs cannot be interrupted: when a job is in progress (a
-        model run or a gradient job) the user is asked whether to
-        wait, and the event loop pumps until the worker finishes
-        (the window stays responsive and shows the final results)
-        or the close is cancelled.
+        Jobs cannot be interrupted: when a job is in progress (a model
+        run, a calibration, a gradient job, or a line search) the user
+        is asked whether to wait, and the event loop pumps until the
+        worker finishes (the window stays responsive and shows the
+        final results) or the close is cancelled.  A calibration is the
+        one job that can be ended early: its *Finish now* button stays
+        clickable while this loop pumps, so the user can keep the best
+        parameters found so far and close.
         """
         if self._worker is not None and self._worker.isRunning():
             answer: QMessageBox.StandardButton = QMessageBox.question(
                 self,
-                "Model run in progress",
-                "A model run is in progress and cannot be interrupted. "
-                "Wait for it to finish before closing?",
+                "Job in progress",
+                "A job is in progress and cannot be interrupted. "
+                "Wait for it to finish before closing?  (A calibration "
+                "can be ended early with *Finish now*.)",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:

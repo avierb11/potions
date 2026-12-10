@@ -3,6 +3,8 @@ from typing import Optional
 import polars as pl
 import numpy as np
 
+from .common_types import MassCouplingMatrix
+
 class OptimizationError(Exception):
     # Positional-only: CPython never forwards keyword arguments to the
     # ``__new__`` of an exception class, so only positional construction
@@ -179,8 +181,14 @@ class EquilibriumParameters:
     total: pl.DataFrame
 
     def __init__(
-        self, stoich: pl.DataFrame, log_eq_consts: pl.Series, total: pl.DataFrame
+        self,
+        stoich: pl.DataFrame,
+        log_eq_consts: pl.Series,
+        total: pl.DataFrame,
+        charge_balance: bool = True,
     ): ...
+    @property
+    def charge_balance(self) -> bool: ...
     def solve_equilibrium(
         self, chms: np.ndarray, verbose: bool = False
     ) -> np.ndarray: ...
@@ -414,7 +422,10 @@ class ReactionNetwork:
         secondary: list[SecondarySpecies],
         mineral_kinetics: MineralKineticData,
         exchange_species: list[ExchangeReaction],
+        charge_balance: bool = True,
     ) -> None: ...
+    @property
+    def charge_balance(self) -> bool: ...
     @property
     def species_order(self) -> list[str]: ...
     @property
@@ -480,6 +491,8 @@ class ReactionNetwork:
     def from_file(path: str) -> ReactionNetwork: ...
     def to_file(self, path: str) -> None: ...
     def validate(self) -> list[NetworkValidationIssue]: ...
+    def __getstate__(self) -> tuple[object, ...]: ...
+    def __setstate__(self, state: tuple[object, ...]) -> None: ...
 
 # Network file format
 class NetworkValidationIssue:
@@ -608,12 +621,19 @@ class OtherError(Exception):
     pass
 
 
+# `lat_mat` / `vert_mat` are mass coupling weights, not adjacency maps: each entry
+# must be the donor/receiver area ratio `s_d / s_r` for that edge (0 where the zones
+# are not connected). Passing a 0/1 adjacency is a type error because it silently
+# discards `1 - s_r / s_d` of the donor's moles while the inflow denominator
+# (`HydroStep.q_in`) is already area-weighted. Build them with
+# `HydrologicalModel.lat_mat_scaled` / `.vert_mat_scaled`.
+# `lat_mass_init` / `vert_mass_init` are donor-area mole rows and are *not* weighted.
 def run_zone_steps(
     zones: list[RtZone],
     states: np.ndarray,
     forcings: list[RtForcing],
-    lat_mat: np.ndarray,
-    vert_mat: np.ndarray,
+    lat_mat: MassCouplingMatrix,
+    vert_mat: MassCouplingMatrix,
     surface_zone_ids: list[int],
     dt: float,
     verbose: bool = False,

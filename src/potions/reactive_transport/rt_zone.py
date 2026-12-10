@@ -50,7 +50,11 @@ class RtStep:
     """Holds the results of a single time step for a ReactiveTransportZone."""
 
     state: NDArray[np.float64]  # Final concentration of each species after the step
-    mineral_rates: NDArray[np.float64]  # Rate of mineral reactions
+    # Per-liter mineral reaction rate (mol/(L·day)): the canonical
+    # zone-level quantity the kinetic ODE consumes. The model-results
+    # column `{mineral}_rate_{zone}` is this value multiplied by the
+    # zone's water storage (mol per m² of the zone's area per day).
+    mineral_rates: NDArray[np.float64]
 
 
 # ==== Functions ==== #

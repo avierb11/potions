@@ -15,7 +15,7 @@ from pandas import DataFrame, Index, Series, Timestamp
 import scipy.optimize as opt
 import emcee  # type: ignore
 
-from .common_types import ForcingData, HydroModelStep
+from .common_types import ForcingData, HydroModelStep, MassCouplingMatrix
 from .hydro_results import HydroModelResults
 from .core import HydroForcing, HydrologicZone, HydroStep, ScalarRootFindingError
 from .model_components import Layer, is_bottom_zone
@@ -152,10 +152,10 @@ class HydrologicalModel:
         # the river outflow row carries the receiver scale (s_r) so the outlet
         # is a catchment-mean depth.
         self.__zone_scales: NDArray = self.get_zone_scales(scales)
-        self.__lat_matrix_scaled: NDArray = self.get_scaled_lat_mat(
+        self.__lat_matrix_scaled: MassCouplingMatrix = self.get_scaled_lat_mat(
             lat, self.__zone_scales
         )
-        self.__vert_matrix_scaled: NDArray = self.get_scaled_vert_mat(
+        self.__vert_matrix_scaled: MassCouplingMatrix = self.get_scaled_vert_mat(
             vert, self.__zone_scales
         )
 
@@ -227,13 +227,13 @@ class HydrologicalModel:
         return self.__lat_matrix
 
     @property
-    def lat_mat_scaled(self) -> NDArray[f64]:
+    def lat_mat_scaled(self) -> MassCouplingMatrix:
         """The area-weighted matrix describing lateral connectivity.
 
         Lateral edges carry the donor/receiver area ratio (`s_d / s_r`) and
         the river-outflow row carries the receiver scale (`s_r`). Used at
         run time so that inter-zone transfer and outlet discharge are
-        area-consistent.
+        area-consistent, for both water and solute masses.
         """
         return self.__lat_matrix_scaled
 
@@ -248,7 +248,7 @@ class HydrologicalModel:
         return self.__vert_matrix
 
     @property
-    def vert_mat_scaled(self) -> NDArray[f64]:
+    def vert_mat_scaled(self) -> MassCouplingMatrix:
         """The area-weighted matrix describing vertical connectivity.
 
         Vertical edges join zones of the same column (ratio 1) except where a
@@ -403,7 +403,7 @@ class HydrologicalModel:
     @staticmethod
     def get_scaled_lat_mat(
         lat_mat: NDArray[f64], zone_scales: NDArray[f64]
-    ) -> NDArray[f64]:
+    ) -> MassCouplingMatrix:
         """Builds an area-weighted lateral connectivity matrix.
 
         The plain lateral matrix (`lat_mat`) encodes 0/1 adjacency, with an
@@ -424,8 +424,11 @@ class HydrologicalModel:
             zone_scales: The length-`n` vector of per-zone area fractions.
 
         Returns:
-            NDArray[f64]: The area-weighted lateral matrix, same shape as
-                `lat_mat`.
+            MassCouplingMatrix: The area-weighted lateral matrix, same shape
+                as `lat_mat`.  This is the sole point where the area weights
+                become a `MassCouplingMatrix`: the value is identical to the
+                plain matrix, and the type marks it as the only matrix fit to
+                weight inter-zone solute masses.
 
         Raises:
             ModelStructureError: If any zone has a non-positive area, since
@@ -446,12 +449,12 @@ class HydrologicalModel:
         # Weight the river-outflow row by the receiver (river-zone) scale.
         scaled[n, :] = scaled[n, :] * zone_scales
 
-        return scaled
+        return MassCouplingMatrix(scaled)
 
     @staticmethod
     def get_scaled_vert_mat(
         vert_mat: NDArray[f64], zone_scales: NDArray[f64]
-    ) -> NDArray[f64]:
+    ) -> MassCouplingMatrix:
         """Builds an area-weighted vertical connectivity matrix.
 
         A vertical edge normally joins two zones of the *same* column, so the
@@ -465,8 +468,9 @@ class HydrologicalModel:
             zone_scales: The length-`n` vector of per-zone area fractions.
 
         Returns:
-            NDArray[f64]: The area-weighted vertical matrix, same shape as
-                `vert_mat`.
+            MassCouplingMatrix: The area-weighted vertical matrix, same shape
+                as `vert_mat`.  Branded like `get_scaled_lat_mat`: it is the
+                only matrix fit to weight inter-zone solute masses.
 
         Raises:
             ModelStructureError: If any zone has a non-positive area, since
@@ -478,7 +482,7 @@ class HydrologicalModel:
         receiver_scales = zone_scales[:, np.newaxis]  # shape (n, 1)
         donor_scales = zone_scales[np.newaxis, :]  # shape (1, n)
         scaled = scaled * donor_scales / receiver_scales
-        return scaled
+        return MassCouplingMatrix(scaled)
 
     @staticmethod
     def _check_positive_scales(zone_scales: NDArray[f64]) -> None:

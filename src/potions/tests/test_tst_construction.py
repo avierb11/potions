@@ -39,6 +39,7 @@ from ..core import (
     ReactionNetwork as CoreReactionNetwork,
     TstParameters as CoreTstParameters,
 )
+from ..reactive_transport.common_networks import get_east_river_carbon_network
 from ..reactive_transport.database import (
     ChemicalDatabase as PythonDatabase,
 )
@@ -71,6 +72,29 @@ SOC_CALCITE_ORDER: list[str] = [
     "X-",
     "XDOC",
 ]
+
+# Species order of the East River carbon network: the showcase order with
+# the placeholder pyrite mineral appended to the mineral block.
+EAST_RIVER_ORDER: list[str] = [
+    "DOC",
+    "Ca++",
+    "HCO3-",
+    "H+",
+    "CO2(aq)",
+    "CO3--",
+    "SOC(s)",
+    "SOC-lz(s)",
+    "Calcite(s)",
+    "Pyrite_Simple(s)",
+    "X-",
+    "XDOC",
+]
+
+# The placeholder mineral pairs log10 K = 300 with an empty dependence so
+# the TST driving term (1 - Q/K) is indistinguishable from 1: the linear
+# K is 10 ** 300, and Q = [H+] can never approach it.
+LOG10_K_PYRITE_SIMPLE: float = 300.0
+K_PYRITE_SIMPLE: float = 10.0 ** LOG10_K_PYRITE_SIMPLE
 
 
 def core_db() -> CoreDatabase:
@@ -272,3 +296,116 @@ def test_python_property_matches_rust_construction() -> None:
     assert params.stoich.loc["Calcite(s)", "H+"] == 0.0
     assert params.dep.loc["Calcite(s)"].eq(0.0).all()
     assert params.min_eq_const["Calcite(s)"] == pytest.approx(KSP_CALCITE)
+
+
+# ===================== East River carbon network ===================== #
+def test_core_database_carries_pyrite_simple() -> None:
+    """The compiled default database carries the placeholder mineral and
+    its TST entry: dissolution into ``H+`` alone, no forward-rate
+    dependence, and the sentinel solubility constant."""
+    database: CoreDatabase = core_db()
+
+    mineral = database.mineral_species["Pyrite_Simple(s)"]
+    assert mineral.name == "Pyrite_Simple(s)"
+    assert mineral.stoichiometry == {"H+": 1.0, "Pyrite_Simple(s)": -1.0}
+    assert mineral.eq_consts[1] == pytest.approx(LOG10_K_PYRITE_SIMPLE)
+
+    reaction = database.tst_reactions["Pyrite_Simple(s)"]["default"]
+    assert reaction.mineral_name == "Pyrite_Simple(s)"
+    assert reaction.label == "default"
+    assert reaction.rate_constant == pytest.approx(-6.0)
+    assert reaction.dependence == {}
+
+
+def test_python_database_carries_pyrite_simple() -> None:
+    """The pure-Python default database carries the same placeholder
+    entries: the Python and Rust JSON copies stay byte-identical."""
+    database: PythonDatabase = PythonDatabase.load_default()
+
+    mineral = database.mineral_species["Pyrite_Simple(s)"]
+    assert mineral.name == "Pyrite_Simple(s)"
+    assert mineral.stoichiometry == {"H+": 1.0, "Pyrite_Simple(s)": -1.0}
+    assert mineral.eq_consts[1] == pytest.approx(LOG10_K_PYRITE_SIMPLE)
+
+    reaction = database.tst_reactions["Pyrite_Simple(s)"]["default"]
+    assert reaction.mineral_name == "Pyrite_Simple(s)"
+    assert reaction.label == "default"
+    assert reaction.rate_constant == pytest.approx(-6.0)
+    assert reaction.dependence == {}
+
+
+def test_east_river_network_orders_and_validates() -> None:
+    """The library builder assembles the showcase network with the
+    placeholder mineral appended to the mineral block, and the network
+    passes the same validation the GUI network editor runs."""
+    network: CoreReactionNetwork = get_east_river_carbon_network()
+
+    assert list(network.species_order) == EAST_RIVER_ORDER
+    assert network.mineral_names == [
+        "SOC(s)",
+        "SOC-lz(s)",
+        "Calcite(s)",
+        "Pyrite_Simple(s)",
+    ]
+    assert network.validate() == []
+
+
+def test_east_river_pyrite_simple_tst_row() -> None:
+    """TST construction for the East River network: the placeholder's
+    stoichiometry row is ``H+`` only (its own column is zero, unit
+    activity), its dependence row is all zeros, and its linear K is
+    ``10 ** 300``."""
+    network: CoreReactionNetwork = get_east_river_carbon_network()
+    tst: CoreTstParameters = network.tst_params
+    stoich: np.ndarray = stoich_matrix(tst, EAST_RIVER_ORDER)
+    dep: np.ndarray = dep_matrix(tst, EAST_RIVER_ORDER)
+    k: np.ndarray = tst.min_eq_const.to_numpy()
+
+    # Rows follow the mineral order: SOC(s), SOC-lz(s), Calcite(s),
+    # Pyrite_Simple(s).
+    assert stoich.shape == (4, len(EAST_RIVER_ORDER))
+    assert stoich[0].tolist() == [0.0] * len(EAST_RIVER_ORDER)
+    assert stoich[1].tolist() == [0.0] * len(EAST_RIVER_ORDER)
+
+    pyrite_row: np.ndarray = stoich[3]
+    assert pyrite_row.tolist() == pytest.approx(
+        [1.0 if name == "H+" else 0.0 for name in EAST_RIVER_ORDER]
+    )
+    assert dep[3].tolist() == [0.0] * len(EAST_RIVER_ORDER)
+    assert k.tolist() == pytest.approx([1.0, 1.0, KSP_CALCITE, K_PYRITE_SIMPLE])
+
+
+def test_east_river_pyrite_simple_rate_is_concentration_independent() -> None:
+    """The placeholder's TST driving term stays at 1 across wildly
+    different network states: no forward dependence, and Q = [H+] can
+    never approach the 10 ** 300 solubility constant.  The calcite row in
+    the same states does vary, showing the states really differ."""
+    network: CoreReactionNetwork = get_east_river_carbon_network()
+    tst: CoreTstParameters = network.tst_params
+
+    def state(h_plus: float, co3: float) -> NDArray[np.float64]:
+        """A full network concentration vector at the given H+ and CO3--."""
+        vec: NDArray[np.float64] = np.zeros(len(EAST_RIVER_ORDER))
+        vec[EAST_RIVER_ORDER.index("DOC")] = 1e-3
+        vec[EAST_RIVER_ORDER.index("Ca++")] = 1e-3
+        vec[EAST_RIVER_ORDER.index("HCO3-")] = 1e-3
+        vec[EAST_RIVER_ORDER.index("H+")] = h_plus
+        vec[EAST_RIVER_ORDER.index("CO2(aq)")] = 1e-4
+        vec[EAST_RIVER_ORDER.index("CO3--")] = co3
+        vec[EAST_RIVER_ORDER.index("Pyrite_Simple(s)")] = 0.1
+        vec[EAST_RIVER_ORDER.index("X-")] = 1e-3
+        vec[EAST_RIVER_ORDER.index("XDOC")] = 1e-4
+        return vec
+
+    rates_acidic: np.ndarray = tst.rate(state(1e-3, 1e-6))
+    rates_circumneutral: np.ndarray = tst.rate(state(1e-7, 1e-4))
+    rates_basic: np.ndarray = tst.rate(state(1e-9, 1e-2))
+
+    # Rate rows follow the mineral order: Pyrite_Simple(s) is row 3.
+    for rates in (rates_acidic, rates_circumneutral, rates_basic):
+        assert rates[3] == pytest.approx(1.0, rel=1e-9)
+
+    calcite_rates: list[float] = [
+        float(rates[2]) for rates in (rates_acidic, rates_circumneutral, rates_basic)
+    ]
+    assert calcite_rates[0] > calcite_rates[1] > calcite_rates[2]

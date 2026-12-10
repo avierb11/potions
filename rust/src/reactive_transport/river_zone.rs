@@ -432,9 +432,9 @@ impl RiverZone {
                     c_after_rt.clone()
                 } else {
                     let initial_x = self.last_x_free.get(self.num_free());
-                    let x_free = self
-                        .eq
-                        .x_free_solve_rust(&c_after_rt, &initial_x, verbose)?;
+                    let x_free =
+                        self.eq
+                            .x_free_solve_rust(&c_after_rt, &initial_x, verbose, None)?;
                     self.last_x_free.set(x_free.clone());
                     self.eq.conc_func_rust(&x_free)
                 }

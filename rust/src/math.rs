@@ -94,6 +94,29 @@ const MULTI_MAXITER: usize = 100;
 /// *component-wise maximum* `max|f|` (absolute error per conservation/charge
 /// balance), so `MULTI_TOL = 1e-6` is exactly "absolute error < 1e-6".
 const MULTI_TOL: f64 = 1e-6;
+
+/// Backup-tier acceptance bar for the *completion* solve that finalizes a
+/// step rescued by the Python fsolve backup (`RtZone::step_with_solution`).
+///
+/// When the internal Newton / LM kinetic chain stalls, the Python driver
+/// re-solves the step with `scipy.optimize.fsolve` — vetting the candidate
+/// against its own 1e-3 `FSOLVE_BACKUP_RESIDUAL_MAX` — and finalizes it
+/// through `step_with_solution`. The speciation re-equilibration that
+/// finalizes such a step starts from a stalled, ill-conditioned basin, and
+/// there the shared 1e-6 bar is not reachable within the iteration budget:
+/// the East River near-dry knife-edge basins stall the completion solve at
+/// max|f| ~ 1e-5, so a rescue that passed the Python vetting was — by
+/// construction — never able to complete.
+///
+/// `MULTI_TOL_BACKUP` closes that gap *only on the rescue-completion path*.
+/// The solver still aims at `MULTI_TOL` (the primary per-iteration exits
+/// stay 1e-6); the relaxed bar applies exclusively to the stall /
+/// budget-exhaustion acceptance of the best iterate. Normal (un-rescued)
+/// steps thread `backup_tol = None` through the whole chain and are
+/// unaffected. The value matches the kinetic-state validity gate tier
+/// (`KINETIC_AQ_TOLERANCE`), so an accepted completion residual always
+/// comes with an accepted state validity.
+pub const MULTI_TOL_BACKUP: f64 = 1.0e-4;
 /// Relative-step bar for declaring an iterate "stopped moving" (a backstop
 /// exit; the primary exit is the `max|f| <= MULTI_TOL` residual test).
 const MULTI_TOL_STEP: f64 = 1e-12;
@@ -978,7 +1001,7 @@ where
     F: Fn(&Array1<f64>) -> Array1<f64>,
     G: Fn(&Array1<f64>) -> Array2<f64>,
 {
-    match newton_analytic_core(f, jf, x_0, None, verbose) {
+    match newton_analytic_core(f, jf, x_0, None, None, verbose) {
         Ok(x) => Ok(x),
         Err(parts) => Err(newton_failure(parts)),
     }
@@ -1002,7 +1025,7 @@ where
     F: Fn(&Array1<f64>) -> Array1<f64>,
     G: Fn(&Array1<f64>) -> Array2<f64>,
 {
-    match newton_analytic_core(f, jf, x_0, None, verbose) {
+    match newton_analytic_core(f, jf, x_0, None, None, verbose) {
         Ok(x) => Ok(x),
         Err(parts) => levenberg_marquardt_with_jacobian(f, jf, parts.best_x, verbose),
     }
@@ -1024,20 +1047,32 @@ where
 /// ~1e20 on the ill-conditioned basins) can otherwise carry accepted damped
 /// steps to |x_free| ~ 1e13, from which `10^(N x + b)` over/underflows and the
 /// accepted state fails the physical-validity gate.
+///
+/// `backup_tol` is threaded unchanged to both stages: it relaxes only their
+/// stall / budget-exhaustion acceptance of the best iterate (see
+/// [`MULTI_TOL_BACKUP`]); `None` reproduces the historical behavior exactly.
 pub fn find_root_multi_analytic_then_lm_bounded<'a, F, G>(
     f: &F,
     jf: &G,
     x_0: Array1<f64>,
     box_: &IterBox,
+    backup_tol: Option<f64>,
     verbose: bool,
 ) -> PyResult<Array1<f64>>
 where
     F: Fn(&Array1<f64>) -> Array1<f64>,
     G: Fn(&Array1<f64>) -> Array2<f64>,
 {
-    match newton_analytic_core(f, jf, x_0, Some(box_), verbose) {
+    match newton_analytic_core(f, jf, x_0, Some(box_), backup_tol, verbose) {
         Ok(x) => Ok(x),
-        Err(parts) => levenberg_marquardt_with_jacobian_bounded(f, jf, parts.best_x, box_, verbose),
+        Err(parts) => levenberg_marquardt_with_jacobian_bounded(
+            f,
+            jf,
+            parts.best_x,
+            box_,
+            backup_tol,
+            verbose,
+        ),
     }
 }
 
@@ -1052,17 +1087,27 @@ where
 /// (no positive fraction feasible) stalls the solver exactly like an
 /// exhausted line search. With `box_ = None` the historical unbounded Newton
 /// behavior is reproduced exactly.
+///
+/// `backup_tol` relaxes only the *final acceptance* of the best iterate when
+/// the run stalls or exhausts its budget (see [`MULTI_TOL_BACKUP`]); the
+/// per-iteration convergence target stays `MULTI_TOL`, so the solver always
+/// aims for the full bar and the loosening can only matter for runs that
+/// would otherwise error. `None` reproduces the historical behavior exactly.
 fn newton_analytic_core<F, G>(
     f: &F,
     jf: &G,
     x_0: Array1<f64>,
     box_: Option<&IterBox>,
+    backup_tol: Option<f64>,
     verbose: bool,
 ) -> Result<Array1<f64>, MultiFailureParts>
 where
     F: Fn(&Array1<f64>) -> Array1<f64>,
     G: Fn(&Array1<f64>) -> Array2<f64>,
 {
+    // The bar the *best iterate* must meet when the run stalls or exhausts
+    // its budget: the normal bar unless a backup-tier tolerance is supplied.
+    let accept_tol: f64 = backup_tol.unwrap_or(MULTI_TOL);
     let mut x: Array1<f64> = x_0.clone();
     let mut f_x: Array1<f64> = f(&x);
     let mut err: f64 = max_abs(&f_x);
@@ -1180,8 +1225,9 @@ where
     }
 
     // Line search exhausted or the iteration budget was used up: accept the best
-    // iterate seen if it meets the absolute-residual bar.
-    if best_err <= MULTI_TOL {
+    // iterate seen if it meets the absolute-residual bar (backup-tier when a
+    // `backup_tol` was supplied for a rescue-completion solve).
+    if best_err <= accept_tol {
         return Ok(best_x);
     }
     Err(MultiFailureParts {
@@ -1391,7 +1437,7 @@ pub fn levenberg_marquardt<'a, F>(f: &F, x_0: Array1<f64>, verbose: bool) -> PyR
 where
     F: Fn(&Array1<f64>) -> Array1<f64>,
 {
-    levenberg_marquardt_impl(f, None, x_0, None, verbose)
+    levenberg_marquardt_impl(f, None, x_0, None, None, verbose)
 }
 
 /// Levenberg-Marquardt with an *analytical* Jacobian. The Jacobian of the
@@ -1408,7 +1454,7 @@ where
     F: Fn(&Array1<f64>) -> Array1<f64>,
     G: Fn(&Array1<f64>) -> Array2<f64>,
 {
-    levenberg_marquardt_impl(f, Some(jf), x_0, None, verbose)
+    levenberg_marquardt_impl(f, Some(jf), x_0, None, None, verbose)
 }
 
 /// Levenberg-Marquardt with an analytical Jacobian, with every trial point
@@ -1420,34 +1466,52 @@ where
 /// historical trial sequence `{1, 1/2, ...}` is reproduced exactly in the
 /// unbounded case; a fully blocked step is rejected and damped instead of
 /// tested.
+///
+/// `backup_tol` relaxes only the stall / budget-exhaustion acceptance of the
+/// best iterate (see [`MULTI_TOL_BACKUP`]); `None` reproduces the historical
+/// behavior exactly.
 pub fn levenberg_marquardt_with_jacobian_bounded<'a, F, G>(
     f: &F,
     jf: &G,
     x_0: Array1<f64>,
     box_: &IterBox,
+    backup_tol: Option<f64>,
     verbose: bool,
 ) -> PyResult<Array1<f64>>
 where
     F: Fn(&Array1<f64>) -> Array1<f64>,
     G: Fn(&Array1<f64>) -> Array2<f64>,
 {
-    levenberg_marquardt_impl(f, Some(jf), x_0, Some(box_), verbose)
+    levenberg_marquardt_impl(f, Some(jf), x_0, Some(box_), backup_tol, verbose)
 }
 
 /// Shared Levenberg-Marquardt iterate body (finite-difference or analytic
 /// Jacobian). When `box_` is `Some`, trial steps are clipped to the box (see
 /// [`max_alpha_in_box`]); a fully blocked step is rejected and damped. With
 /// `box_ = None` the historical unbounded behavior is reproduced exactly.
+///
+/// `backup_tol` relaxes only the *acceptance* sites that rescue a stalled or
+/// budget-exhausted run (the `step_converged` acceptances and the final
+/// best-iterate acceptance): with a backup tier supplied, those sites accept
+/// `max|f| <= backup_tol` instead of `max|f| <= MULTI_TOL` (see
+/// [`MULTI_TOL_BACKUP`]). The primary per-iteration exit stays `MULTI_TOL`,
+/// so the iterate always keeps aiming for the full bar and the loosening can
+/// only rescue a run that would otherwise error. `None` reproduces the
+/// historical behavior exactly.
 fn levenberg_marquardt_impl<'a, F>(
     f: &F,
     jac: Option<&dyn Fn(&Array1<f64>) -> Array2<f64>>,
     x_0: Array1<f64>,
     box_: Option<&IterBox>,
+    backup_tol: Option<f64>,
     verbose: bool,
 ) -> PyResult<Array1<f64>>
 where
     F: Fn(&Array1<f64>) -> Array1<f64>,
 {
+    // The bar the stalled / exhausted run may accept for its best iterate:
+    // the normal bar unless a backup-tier tolerance is supplied.
+    let accept_tol: f64 = backup_tol.unwrap_or(MULTI_TOL);
     let mut x: Array1<f64> = x_0.clone();
     let mut f_x: Array1<f64> = f(&x);
     // Levenberg-Marquardt's damping/gain-ratio machinery is phrased in terms of
@@ -1646,7 +1710,7 @@ where
                 lambdas.push(lambda);
                 jacobians.push(jac_x.clone());
 
-                if step_converged && err_max <= MULTI_TOL {
+                if step_converged && err_max <= accept_tol {
                     return Ok(x);
                 }
             } else {
@@ -1660,13 +1724,13 @@ where
 
         // The iterate has stopped moving (relative step converged, e.g. damping at
         // its cap): accept the best iterate only if it still meets the *absolute*
-        // residual bar (max|f| <= MULTI_TOL, 1e-6). No relative loosening is
-        // allowed: with a cold-start residual above 1e3 a fraction-of-initial bar
-        // would accept a plateau that sits above the 1e-6 bar, and on
-        // ill-conditioned speciation systems that plateau can carry
-        // non-physical (overflowed/underflowed) concentrations that poison the
-        // next step's warm start.
-        if step_converged && best_err <= MULTI_TOL {
+        // residual bar (`accept_tol`: 1e-6 normally, the backup tier on a
+        // rescue-completion solve). No relative loosening is allowed: with a
+        // cold-start residual above 1e3 a fraction-of-initial bar would accept a
+        // plateau that sits above the absolute bar, and on ill-conditioned
+        // speciation systems that plateau can carry non-physical (overflowed /
+        // underflowed) concentrations that poison the next step's warm start.
+        if step_converged && best_err <= accept_tol {
             return Ok(best_x);
         }
 
@@ -1681,8 +1745,9 @@ where
         }
     }
 
-    // Iteration budget exhausted: prefer the best iterate if it meets the bar.
-    if best_err <= MULTI_TOL {
+    // Iteration budget exhausted: prefer the best iterate if it meets the bar
+    // (backup-tier when a `backup_tol` was supplied for a rescue-completion solve).
+    if best_err <= accept_tol {
         return Ok(best_x);
     }
 

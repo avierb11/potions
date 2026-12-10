@@ -38,7 +38,7 @@ import json
 import re
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
@@ -83,14 +83,14 @@ MODE_HYDRO: Final[str] = "hydro"
 # The set of the valid run modes.
 VALID_MODES: Final[frozenset[str]] = frozenset({MODE_FULL, MODE_HYDRO})
 # The versions of the gui_state.json format accepted on restore:
-# the current one (10, the simulation period), version 9 (the
-# dock-layout blob), version 8 (the maximized-window flag), version 7
-# (the run's network fingerprint), version 6 (the date-based plotting
-# window), version 5 (the selected model's key), version 4 (the
-# objective-table selection), version 3 (the time-series figure's
-# selection list), version 2 (a previous layout), and version 1 (the
-# two-splitter layout, whose splitter sizes are mapped onto the
-# current one).
+# the current one (10, the simulation period and the per-term
+# objective weights), version 9 (the dock-layout blob), version 8
+# (the maximized-window flag), version 7 (the run's network
+# fingerprint), version 6 (the date-based plotting window), version 5
+# (the selected model's key), version 4 (the objective-table
+# selection), version 3 (the time-series figure's selection list),
+# version 2 (a previous layout), and version 1 (the two-splitter
+# layout, whose splitter sizes are mapped onto the current one).
 ACCEPTED_VERSIONS: Final[frozenset[int]] = frozenset(
     {1, 2, 3, 4, 5, 6, 7, 8, 9, GUI_STATE_VERSION}
 )
@@ -140,6 +140,12 @@ class GuiState:
             when the session made no explicit selection (an unset
             selection searches every selectable term) or the state
             predates the selection.
+        objective_weights: The line-search weight coefficients the
+            session had set for its objective terms, keyed by the
+            same ``"<target>: <metric>"`` labels; a term absent from
+            the mapping weighs the default 1.0, and an empty mapping
+            means a session that never touched a weight spin box (or
+            a state saved before weights existed).
         model_key: The key of the model spec the session ran; an
             absent field in a state file means a state saved before
             the model selector existed, which restores the lateral
@@ -180,6 +186,7 @@ class GuiState:
     save_history: bool = False
     mode: str = MODE_FULL
     objective_terms: list[str] | None = None
+    objective_weights: dict[str, float] = field(default_factory=dict)
     model_key: str = DEFAULT_MODEL_KEY
     network_fingerprint: str | None = None
     column_map: dict[str, str | None] | None = None
@@ -235,6 +242,10 @@ class GuiState:
                 if self.objective_terms is not None
                 else None
             ),
+            "objective_weights": {
+                term: float(weight)
+                for term, weight in self.objective_weights.items()
+            },
             "model_key": self.model_key,
             "network_fingerprint": self.network_fingerprint,
             "window_maximized": self.window_maximized,
@@ -295,6 +306,7 @@ class GuiState:
             save_history=optional_save_history(data),
             mode=optional_mode(data),
             objective_terms=optional_objective_terms(data),
+            objective_weights=optional_objective_weights(data),
             model_key=optional_model_key(data),
             network_fingerprint=optional_network_fingerprint(data),
             column_map=optional_column_map(data),
@@ -800,6 +812,42 @@ def optional_objective_terms(data: dict[str, object]) -> list[str] | None:
     return list(raw)
 
 
+def optional_objective_weights(data: dict[str, object]) -> dict[str, float]:
+    """
+    The optional ``objective_weights`` field of a gui_state.json mapping.
+
+    Args:
+        data: The parsed JSON mapping.
+
+    Returns:
+        The field's mapping of objective terms to weight coefficients,
+        or an empty mapping when it is absent or null (a state saved
+        before weights existed restores the default weight for every
+        term).
+
+    Raises:
+        ValueError: Raised when the field is present but is not a
+            mapping of objective terms to numbers.
+    """
+    raw: object = data.get("objective_weights")
+    weights: dict[str, float] = {}
+    if raw is None:
+        return weights
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"gui_state.json 'objective_weights' must be a mapping of "
+            f"objective terms to numbers, got {raw!r}."
+        )
+    for term, value in raw.items():
+        if not isinstance(term, str) or not_number(value):
+            raise ValueError(
+                "gui_state.json 'objective_weights' must map every "
+                f"objective term to a number, got {term!r}: {value!r}."
+            )
+        weights[term] = float(value)
+    return weights
+
+
 def optional_model_key(data: dict[str, object]) -> str:
     """
     The optional ``model_key`` field of a gui_state.json mapping.
@@ -1211,7 +1259,9 @@ def objectives_from_results(
     (see `append_run_history`): the streamflow objectives when the
     run was scored against measured streamflow, and one mapping per
     measured river species when the reactive transport model
-    reported any.  A target with no reported objectives is omitted,
+    reported any, plus one mapping per mass-flux target (the
+    ``"<species> load"`` rows the model reports alongside the
+    species).  A target with no reported objectives is omitted,
     as the on-screen table omits its column.  The hydrology-only
     mode's `GuiRunResults` carries no reactive-transport results, so
     its entry holds the streamflow objectives alone.
@@ -1284,6 +1334,11 @@ class SavedRun:
             None for a run saved before the selection existed or
             without a state file (its search falls back to every
             selectable term).
+        objective_weights: The line-search weight coefficients the
+            run's gui_state recorded for its objective terms, keyed
+            by the same labels; an empty mapping for a run saved
+            before weights existed or without a state file (every
+            term then weighs the default 1.0).
         model_key: The key of the model spec the run was produced
             with, resolved by `saved_run_model_key`.
         network_fingerprint: The fingerprint of the run's reaction
@@ -1319,6 +1374,7 @@ class SavedRun:
     mode: str
     restore_note: str | None
     objective_terms: list[str] | None
+    objective_weights: dict[str, float]
     model_key: str
     network_fingerprint: str | None
     csv_path: str | None
@@ -1388,6 +1444,7 @@ def load_saved_run(run_dir: Path, input_data: GuiInputData) -> SavedRun:
             mode=state.mode,
             restore_note=None,
             objective_terms=state.objective_terms,
+            objective_weights=dict(state.objective_weights),
             model_key=state.model_key,
             network_fingerprint=state.network_fingerprint,
             csv_path=state.csv_path,
@@ -1421,6 +1478,7 @@ def load_saved_run(run_dir: Path, input_data: GuiInputData) -> SavedRun:
         restore_note=note,
         # A stateless run never recorded an objective selection.
         objective_terms=None,
+        objective_weights={},
         model_key=saved_run_model_key(run_dir),
         network_fingerprint=saved_run_network_fingerprint(run_dir),
         # A stateless run never recorded a record file or a mapping.

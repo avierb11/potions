@@ -4,11 +4,12 @@ The parameter panel of the East River calibration GUI.
 Holds the selected model's adjustable parameters in the panel below
 the figure: the hydrology parameters of every zone (blue-themed), the
 single catchment-proportion parameter (when the model has one), the
-reactive-transport parameters of every zone (red-themed, with a header
-per mineral in the reactive zones), and the calibrated initial state.
-The zones, their labels and colors, and their chemistry all come from
-the selected `potions.gui.model_specs.ModelSpec`, so switching the
-model rebuilds the panel in place (see `ParamPanel.reload`).
+reactive-transport parameters of every zone (red-themed, one labelled
+row per mineral in the reactive zones), and the calibrated initial
+state.  The zones, their labels and colors, and their chemistry all
+come from the selected `potions.gui.model_specs.ModelSpec`, so
+switching the model rebuilds the panel in place (see
+`ParamPanel.reload`).
 
 Every parameter whose bounds are distinct is a spin-box cell whose
 range can be re-edited by double-clicking the cell; the value's
@@ -17,11 +18,18 @@ A parameter whose bounds are identical is pinned and shown as a
 read-only cell; double-clicking the cell opens a dialog that gives
 it a range, converting it into a free cell.
 
-In a themed group the cells form a compact grid: each cell shows
-the parameter's symbol to the left of its value (or pinned value),
-and is drawn with a thin border and an alternating row shading, so
-the grid reads as a table of cells.  Every group's title is
-left-aligned, so the titles line up at the panel's left edge.
+In a themed group the cells form a compact grid that reads as one row
+per zone: the zone's label (its color chip and display name) holds the
+grid's left label column, and the zone's parameter cells run to the
+right of it, wrapping onto continuation rows when the zone carries
+more parameters than one row holds.  A reactive zone's kinetic
+parameters take one row per mineral, labelled in the same column with
+the mineral's name.  Each cell shows the parameter's symbol to the
+left of its value (or pinned value) and is drawn with a thin border
+and an alternating row shading, so the grid reads as a table of cells;
+the labels stay undecorated, so a row's name reads as a gutter rather
+than as one more cell.  Every group's title is left-aligned, so the
+titles line up at the panel's left edge.
 
 The "Simulation period" group at the head of the panel selects the
 scored span: the two date pickers of the simulation, the spin-up spin
@@ -44,10 +52,10 @@ the *Use these parameters* button asks it to restore that run's
 parameters to the panel without a re-run.
 """
 
-from typing import Final
+from typing import Final, NamedTuple, Sequence
 
 import pandas as pd
-from PySide6.QtCore import QDate, QDateTime, QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QDate, QDateTime, QEvent, QMargins, QObject, Qt, Signal
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -106,11 +114,25 @@ BOUND_RANGE_MIN: Final[float] = -1e6
 BOUND_RANGE_MAX: Final[float] = 1e6
 BOUND_DECIMALS: Final[int] = 6
 
-# The number of columns in the parameter groups' cell grids: each
-# parameter cell takes one column (a row holds five, the most any
-# zone carries), and a full-width header (a zone or mineral name)
-# spans all of them.
+# The number of parameter columns in the parameter groups' cell
+# grids: each parameter cell takes one column (a row holds five, the
+# most any zone carries).  A group with a label column places its
+# labels to the left of these columns, so a label and its cells share
+# a row.
 GRID_COLUMNS: Final[int] = 5
+
+# The grid column that holds a labelled row's label (a zone name, or
+# the name of the mineral whose kinetic parameters follow).  It sits
+# outside the parameter columns, so `GRID_COLUMNS` always counts
+# parameter cells.
+LABEL_COLUMN: Final[int] = 0
+
+# The left margin (pixels) that indents a mineral label under the zone
+# label whose rows it continues, so the mineral reads as part of that
+# zone rather than as another zone.  It is measured past the zone
+# label's own left margin and its color chip (19px at the app's 12pt
+# font), so a mineral name sits just right of the zone name above it.
+MINERAL_LABEL_INDENT: Final[int] = 32
 
 # The decoration of a themed group's cell grid, keyed by the
 # theme's name: (the band of the even cell rows, the band of the
@@ -124,6 +146,27 @@ GRID_STYLES: Final[dict[str, tuple[str, str, str]]] = {
     HYDRO_THEME.name: ("#F7FAFC", "#E2EBF5", "#C6D5E4"),
     RT_THEME.name: ("#FEF9F8", "#F6E1DD", "#E2C6C1"),
 }
+
+
+class GridSlot(NamedTuple):
+    """
+    Where one widget sits in a group's content grid.
+
+    Attributes:
+        row: The grid row the widget starts in.
+        column: The grid column the widget starts in.
+        column_span: How many columns the widget occupies.
+        row_span: How many rows the widget occupies (a labelled row's
+            label spans every row its zone's cells wrap onto).
+        styled: Whether the widget is drawn as a grid cell (a border
+            and a row band) or left undecorated (a label or header).
+    """
+
+    row: int
+    column: int
+    column_span: int
+    row_span: int
+    styled: bool
 
 
 # =================== #
@@ -402,8 +445,9 @@ class PinnedCell(QWidget):
 
 class BoldHeader(QLabel):
     """
-    A bold subheader inside a group: the name of a mineral or of a
-    plot-selection section.
+    A bold subheader inside a group: the caption of a plot-selection
+    section, or the base of the mineral labels that `MineralHeader`
+    indents into a group's label column.
 
     Args:
         text: The header's text, rendered bold.
@@ -464,9 +508,14 @@ def labeled_date_edit(
 
 class ZoneHeader(QLabel):
     """
-    The bold subheader of a zone's parameters: the zone's color chip
-    (the zone's color from the model spec) followed by its display
-    name.
+    The label of a zone's row in a group's label column: the zone's
+    color chip (the zone's color from the model spec) followed by its
+    display name.
+
+    The label is vertically centered so that a zone whose parameters
+    wrap onto several rows still has its name beside the middle of
+    them, and it stays undecorated (no border or row band) so it reads
+    as the row's name rather than as one more parameter cell.
 
     Args:
         zone: The zone's name; kept for the group's bookkeeping.
@@ -488,7 +537,33 @@ class ZoneHeader(QLabel):
             f'<span style="color: {color};">{ZONE_CHIP}</span> '
             f"<b>{label}</b>"
         )
+        self.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
         self.setContentsMargins(4, 4, 0, 0)
+
+
+class MineralHeader(BoldHeader):
+    """
+    The label of a mineral's row in a group's label column: the
+    mineral's name, indented under the zone label whose row it
+    continues.
+
+    The indent is what keeps a reactive zone's storage row and its
+    mineral rows readable as one zone's block, now that each row has
+    its own label instead of a shared zone header.
+
+    Args:
+        text: The mineral's name, rendered bold.
+        parent: The parent widget; defaults to None.
+    """
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent=parent)
+        margins: QMargins = self.contentsMargins()
+        self.setContentsMargins(
+            MINERAL_LABEL_INDENT, margins.top(), 4, margins.right()
+        )
 
 
 class BoundsDialog(QDialog):
@@ -656,25 +731,34 @@ class ThemedGroup(QWidget):
     stretched button would center the title, because `QToolButton`
     ignores the `text-align` style property).
 
-    The content is a single vertical column by default.  A group
-    built with `grid_columns` lays its cells out in a grid with that
-    many columns, read left to right, top to bottom: each cell takes
-    one column, and a header added with `add_header` starts a new
-    row and spans all of the columns.
+    The content is a single vertical column by default.  A group built
+    with `grid_columns` lays its cells out in a grid with that many
+    *parameter* columns, read left to right, top to bottom.  A group
+    built with `label_column` adds one narrow column on the left (see
+    `LABEL_COLUMN`), which `add_labelled_row` fills with a row's label
+    — a zone name, or the name of the mineral whose parameters follow
+    — while that row's cells run to its right, wrapping onto
+    continuation rows when the row holds more cells than one line, and
+    the label spans them all.  A header added with `add_header` starts
+    a new row and spans the whole grid, which is how the neutral group
+    and the groups without a label column separate their sections.
 
-    In a themed grid group, every cell is drawn as part of a
-    visible grid: a thin border and an alternating row shading,
-    tinted by the theme (see `GRID_STYLES`), while the full-width
-    headers stay undecorated.  A neutral group's cells keep the
-    default look.
+    In a themed grid group, every cell is drawn as part of a visible
+    grid: a thin border and an alternating row shading, tinted by the
+    theme (see `GRID_STYLES`).  The row labels and headers stay
+    undecorated, so each row reads as a name beside its cells rather
+    than as one more cell.  A neutral group's cells keep the default
+    look.
 
     Args:
         title: The title shown in the group's header.
         theme: The theme to apply, or None for the neutral group.
         collapsed: Whether the group starts collapsed.
         parent: The parent widget; defaults to None.
-        grid_columns: The number of columns for the content grid,
-            or None for a single vertical column.
+        grid_columns: The number of parameter columns in the content
+            grid, or None for a single vertical column.
+        label_column: Whether the grid reserves a column left of its
+            parameter columns for the labels of `add_labelled_row`.
     """
 
     def __init__(
@@ -684,14 +768,23 @@ class ThemedGroup(QWidget):
         collapsed: bool = False,
         parent: QWidget | None = None,
         grid_columns: int | None = None,
+        label_column: bool = False,
     ) -> None:
         super().__init__(parent)
         self._title: str = title
         self._theme: Theme | None = theme
         self._grid_columns: int | None = grid_columns
-        self._grid_pos: int = 0
+        self._label_column: bool = label_column
+        # The grid cursor: the next empty slot, as a row and a
+        # position among the parameter columns.
+        self._next_row: int = 0
+        self._next_column: int = 0
         self._grid_stretch_row: int = 0
-        self._grid_positions: dict[int, tuple[int, int, int]] = {}
+        self._grid_positions: dict[int, GridSlot] = {}
+        # The grid rows that hold cells.  A cell's band is decided by
+        # how many cell rows lie above it, so labels and headers never
+        # disturb the alternation.
+        self._cell_rows: set[int] = set()
 
         layout: QVBoxLayout = QVBoxLayout(self)
         layout.setContentsMargins(0, 4, 0, 4)
@@ -719,8 +812,13 @@ class ThemedGroup(QWidget):
             grid: QGridLayout = QGridLayout(self._content)
             grid.setContentsMargins(4, 0, 4, 4)
             grid.setSpacing(2)
-            for column_index in range(grid_columns):
-                grid.setColumnStretch(column_index, 1)
+            # Only the parameter columns stretch: the label column is
+            # left as wide as the widest label it holds, so the cells
+            # keep the width they had before it was added.
+            for parameter_column in range(
+                self._parameter_start(), self._total_columns()
+            ):
+                grid.setColumnStretch(parameter_column, 1)
             grid.setRowStretch(0, 1)
             self._content_layout: QGridLayout | QVBoxLayout = grid
         else:
@@ -771,21 +869,49 @@ class ThemedGroup(QWidget):
         """
         return self._content
 
+    def _total_columns(self) -> int:
+        """
+        The grid's total column count: the parameter columns, plus the
+        label column when the group has one.
+        """
+        assert self._grid_columns is not None
+        return self._grid_columns + self._parameter_start()
+
+    def _parameter_start(self) -> int:
+        """
+        The first grid column a parameter cell may take.
+
+        A group with a label column keeps the columns up to and
+        including `LABEL_COLUMN` for its row labels, so its parameter
+        columns start just to the right of them.
+        """
+        return LABEL_COLUMN + 1 if self._label_column else 0
+
     def add_widget(self, widget: QWidget) -> None:
         """
         Add `widget` to the group's content, in the next free slot.
 
-        In a grid group the slot is the next cell in reading order;
-        in a column group the widget is inserted above the trailing
-        stretch.
+        In a grid group the slot is the next parameter cell in reading
+        order; in a column group the widget is inserted above the
+        trailing stretch.  A group whose rows carry labels is filled
+        with `add_labelled_row` instead, which is what keeps a label
+        and its cells on one row.
 
         Args:
             widget: The cell or caption to add.
         """
         if isinstance(self._content_layout, QGridLayout):
-            assert self._grid_columns is not None
             grid: QGridLayout = self._content_layout
-            self._place_widget(grid, widget, 1, self._grid_columns)
+            self._place(
+                grid,
+                widget,
+                self._next_row,
+                self._parameter_start() + self._next_column,
+                1,
+                1,
+                styled=True,
+            )
+            self._advance_cursor(1)
         else:
             assert isinstance(self._content_layout, QVBoxLayout)
             column: QVBoxLayout = self._content_layout
@@ -795,38 +921,117 @@ class ThemedGroup(QWidget):
         """
         Add a full-width `header` to the group's content.
 
-        In a grid group the header starts a new row and spans all
-        the columns; in a column group it is added like any other
-        widget.
+        In a grid group the header starts a new row and spans every
+        column of the grid, label column included; in a column group it
+        is added like any other widget.
 
         Args:
-            header: The header to add (a zone or mineral label, a
-                caption).
+            header: The header to add (a caption, or a section title of
+                the neutral group).
         """
         if isinstance(self._content_layout, QGridLayout):
-            assert self._grid_columns is not None
-            columns: int = self._grid_columns
             grid: QGridLayout = self._content_layout
-            if self._grid_pos % columns != 0:
-                self._grid_pos += columns - self._grid_pos % columns
-            self._place_widget(grid, header, columns, columns)
+            self._begin_row()
+            self._place(
+                grid,
+                header,
+                self._next_row,
+                0,
+                1,
+                self._total_columns(),
+                styled=False,
+            )
+            self._next_row += 1
         else:
             self.add_widget(header)
 
-    def _place_widget(
+    def add_labelled_row(
+        self, label: QWidget, cells: Sequence[QWidget]
+    ) -> None:
+        """
+        Add one labelled row of the grid: `label` in the label column,
+        `cells` running to its right.
+
+        The cells fill the row's parameter columns left to right and
+        wrap onto as many continuation rows as they need; `label`
+        spans all of those rows, so a row's name stays beside its
+        cells however wide the row is.  Neither the label nor the empty
+        columns to the right of a short row are decorated: the label is
+        a gutter, not a cell.  The grid cursor ends at the row below
+        the block, so the next label starts a new row even when this
+        one left columns free.
+
+        Args:
+            label: The row's label (a zone or mineral name).
+            cells: The parameter cells of the row, in display order.
+
+        Raises:
+            ValueError: Raised when the group was not built as a grid
+                with a label column.
+        """
+        if self._grid_columns is None or not self._label_column:
+            raise ValueError(
+                "A labelled row needs a group built with grid columns "
+                "and a label column."
+            )
+        assert isinstance(self._content_layout, QGridLayout)
+        grid: QGridLayout = self._content_layout
+        columns: int = self._grid_columns
+        row: int = self._next_row
+        row_count: int = max(1, -(-len(cells) // columns))
+        self._place(
+            grid, label, row, LABEL_COLUMN, row_count, 1, styled=False
+        )
+        for offset, cell in enumerate(cells):
+            self._place(
+                grid,
+                cell,
+                row + offset // columns,
+                self._parameter_start() + offset % columns,
+                1,
+                1,
+                styled=True,
+            )
+        self._next_row = row + row_count
+        self._next_column = 0
+
+    def _begin_row(self) -> None:
+        """Move the grid cursor to the start of the next empty row."""
+        if self._next_column != 0:
+            self._next_row += 1
+            self._next_column = 0
+
+    def _advance_cursor(self, cell_count: int) -> None:
+        """
+        Move the grid cursor past `cell_count` parameter columns,
+        wrapping onto the rows below when the current row fills up.
+
+        Args:
+            cell_count: How many parameter columns to move past.
+        """
+        assert self._grid_columns is not None
+        columns: int = self._grid_columns
+        self._next_column += cell_count
+        self._next_row += self._next_column // columns
+        self._next_column %= columns
+
+    def _place(
         self,
         grid: QGridLayout,
         widget: QWidget,
-        span: int,
-        columns: int,
+        row: int,
+        column: int,
+        row_span: int,
+        column_span: int,
+        styled: bool,
     ) -> None:
         """
-        Place `widget` in the next free grid slot, spanning `span`
-        columns, and advance the slot pointer.
+        Place `widget` in the grid slot that starts at (`row`,
+        `column`), spanning `row_span` rows and `column_span` columns,
+        and record the slot it took.
 
-        In a themed group, a cell (a widget spanning fewer than all
-        the columns) is also drawn with the grid's border and the
-        band of its cell row (see `_style_grid_cell`).
+        A styled widget is also drawn as a cell of the grid: the
+        border and the band of its cell row (see `_style_grid_cell`).
 
         A single stretch row is kept after the last placed row, so
         the content stays pinned to the top of the group.
@@ -834,19 +1039,22 @@ class ThemedGroup(QWidget):
         Args:
             grid: The content grid to place into.
             widget: The widget to place.
-            span: How many columns the widget occupies.
-            columns: The grid's total number of columns.
+            row: The row to place it in.
+            column: The column to place it in.
+            row_span: How many rows the widget occupies.
+            column_span: How many columns the widget occupies.
+            styled: Whether to draw the widget as a grid cell.
         """
-        row: int = self._grid_pos // columns
-        col: int = self._grid_pos % columns
-        grid.addWidget(widget, row, col, 1, span)
-        self._grid_positions[id(widget)] = (row, col, span)
-        if span < columns:
+        grid.addWidget(widget, row, column, row_span, column_span)
+        self._grid_positions[id(widget)] = GridSlot(
+            row, column, column_span, row_span, styled
+        )
+        if styled:
             self._style_grid_cell(widget, row)
-        self._grid_pos += span
-        if self._grid_stretch_row <= row:
+        last_row: int = row + row_span - 1
+        if self._grid_stretch_row <= last_row:
             grid.setRowStretch(self._grid_stretch_row, 0)
-            self._grid_stretch_row = row + 1
+            self._grid_stretch_row = last_row + 1
             grid.setRowStretch(self._grid_stretch_row, 1)
 
     def _cell_row_parity(self, row: int) -> int:
@@ -854,8 +1062,9 @@ class ThemedGroup(QWidget):
         The alternating band of the cell row `row`: 0 for the
         group's first cell row, 1 for its second, and so on.
 
-        Only rows that hold cells are counted, so the full-width
-        zone and mineral headers do not disturb the alternation.
+        Only rows that hold cells are counted (see `_cell_rows`), so
+        the labels and headers of the grid do not disturb the
+        alternation.
 
         Args:
             row: The grid row of the cell to look up.
@@ -863,31 +1072,24 @@ class ThemedGroup(QWidget):
         Returns:
             The row's band: 0 (the first band) or 1 (the second).
         """
-        assert self._grid_columns is not None
-        columns: int = self._grid_columns
-        cell_rows_above: int = len(
-            {
-                position[0]
-                for position in self._grid_positions.values()
-                if position[0] < row and position[2] < columns
-            }
-        )
-        return cell_rows_above % 2
+        return sum(1 for cell_row in self._cell_rows if cell_row < row) % 2
 
     def _style_grid_cell(self, widget: QWidget, row: int) -> None:
         """
         Draw a cell of a themed grid: a 1px border and the band of
-        its cell row (see `GRID_STYLES`).
+        its cell row (see `GRID_STYLES`), and remember its row as a
+        cell row for the band of the rows below it.
 
         The rule is scoped to the cell's object name, so it does
         not cascade into the cell's children (the symbol label and
         the spin box keep their own styles).  Cells of a neutral
-        group are left undecorated, as are the full-width headers.
+        group are left undecorated, as are the row labels and headers.
 
         Args:
             widget: The cell to draw.
             row: The grid row the cell occupies.
         """
+        self._cell_rows.add(row)
         if self._theme is None:
             return
         band_a, band_b, line = GRID_STYLES[self._theme.name]
@@ -921,24 +1123,24 @@ class ThemedGroup(QWidget):
                 layout.
         """
         if isinstance(self._content_layout, QGridLayout):
-            assert self._grid_columns is not None
-            columns: int = self._grid_columns
             grid: QGridLayout = self._content_layout
-            position: tuple[int, int, int] | None = (
-                self._grid_positions.pop(id(old), None)
-            )
-            if position is None:
+            slot: GridSlot | None = self._grid_positions.pop(id(old), None)
+            if slot is None:
                 raise ValueError(
                     "Cannot replace a widget that is not in this "
                     "group's content."
                 )
-            row, col, span = position
             grid.removeWidget(old)
             old.deleteLater()
-            grid.addWidget(new, row, col, 1, span)
-            self._grid_positions[id(new)] = (row, col, span)
-            if span < columns:
-                self._style_grid_cell(new, row)
+            self._place(
+                grid,
+                new,
+                slot.row,
+                slot.column,
+                slot.row_span,
+                slot.column_span,
+                slot.styled,
+            )
         else:
             assert isinstance(self._content_layout, QVBoxLayout)
             column: QVBoxLayout = self._content_layout
@@ -1002,16 +1204,21 @@ class ParamPanel(QScrollArea):
     their state, so `selection()` still reports it (the window needs
     it when the user switches back to full mode).
 
-    The four parameter groups lay their cells out in a five-column
-    grid: each cell (the symbol to the left of one parameter's
-    value) takes one column, so a row holds five, the most
-    parameters any zone carries, and a zone or mineral header spans
-    all of them.  Every group's title is left-aligned, so the
-    titles line up at the panel's left edge.  The *Plots* group's
-    controls take two per row.  In a themed group the cells are
-    drawn as a visible grid (a thin border and an alternating row
-    shading; see `ThemedGroup`).  Free parameters (distinct
-    bounds) are editable spin-box cells; degenerate parameters
+    The parameter groups lay their cells out in a five-column grid:
+    each cell (the symbol to the left of one parameter's value) takes
+    one column, so a row holds five, the most parameters any zone
+    carries.  *Hydrology* and *Reactive transport* reserve a narrow
+    column left of those five for the label of each row — the zone's
+    name, or a mineral's name indented under its zone — so every zone
+    reads as one row of its own parameters beside its name rather than
+    as a header row with cells below it.  *Catchment proportion* and
+    *Initial state* hold too few parameters to name row by row and keep
+    the plain grid.  Every group's title is left-aligned, so the titles
+    line up at the panel's left edge.  The *Plots* group's controls take
+    two per row.  In a themed group the cells are drawn as a visible
+    grid (a thin border and an alternating row shading; see
+    `ThemedGroup`) and the row labels stay undecorated.  Free parameters
+    (distinct bounds) are editable spin-box cells; degenerate parameters
     (identical bounds) are pinned and shown as read-only cells that
     unlock on double-click.  A free cell's range can be re-edited
     by double-clicking the cell.
@@ -1454,22 +1661,31 @@ class ParamPanel(QScrollArea):
                     optional_group.setVisible(False)
 
     def _populate_hydrology(self) -> ThemedGroup:
-        """The blue-themed hydrology group: one cell per zone parameter."""
+        """
+        The blue-themed hydrology group: one labelled row per zone,
+        the zone's label in the label column and its parameter cells
+        to the right of it.
+        """
         group: ThemedGroup = ThemedGroup(
-            "Hydrology", HYDRO_THEME, grid_columns=GRID_COLUMNS
+            "Hydrology",
+            HYDRO_THEME,
+            grid_columns=GRID_COLUMNS,
+            label_column=True,
         )
         spec = self._input_data.spec
         for zone in spec.zones:
-            group.add_header(
-                ZoneHeader(
-                    zone, spec.zone_labels[zone], spec.zone_colors[zone]
-                )
-            )
             zone_class: type[pt.HydrologicZone] = (
                 spec.model_class.get_zone_type(zone)
             )
-            for param in zone_class.parameter_names():
-                self._add_param_cell(group, f"{zone}.{param}")
+            group.add_labelled_row(
+                ZoneHeader(
+                    zone, spec.zone_labels[zone], spec.zone_colors[zone]
+                ),
+                [
+                    self._make_param_cell(f"{zone}.{param}", group.theme)
+                    for param in zone_class.parameter_names()
+                ],
+            )
         return group
 
     def _populate_proportion(self) -> ThemedGroup | None:
@@ -1495,30 +1711,41 @@ class ParamPanel(QScrollArea):
 
     def _populate_reactive(self) -> ThemedGroup:
         """
-        The red-themed reactive-transport group: per-zone storage
-        parameters, and per-mineral kinetic parameters in every
-        reactive zone.
+        The red-themed reactive-transport group: one labelled row per
+        zone holding that zone's storage parameters, and one indented
+        labelled row per mineral holding that mineral's kinetic
+        parameters in every reactive zone.
         """
         group: ThemedGroup = ThemedGroup(
-            "Reactive transport", RT_THEME, grid_columns=GRID_COLUMNS
+            "Reactive transport",
+            RT_THEME,
+            grid_columns=GRID_COLUMNS,
+            label_column=True,
         )
         spec = self._input_data.spec
         mineral_names: list[str] = self._input_data.network.mineral_names
         for zone in spec.zones:
-            group.add_header(
+            group.add_labelled_row(
                 ZoneHeader(
                     zone, spec.zone_labels[zone], spec.zone_colors[zone]
-                )
+                ),
+                [
+                    self._make_param_cell(f"{zone}.{param}", group.theme)
+                    for param in RT_DIM_PARAMS
+                ],
             )
-            for param in RT_DIM_PARAMS:
-                self._add_param_cell(group, f"{zone}.{param}")
-            if spec.zone_configs[zone].do_reactions:
-                for mineral_id, mineral_name in enumerate(mineral_names):
-                    group.add_header(BoldHeader(mineral_name, top_margin=4))
-                    for field in MINERAL_PARAMS:
-                        self._add_param_cell(
-                            group, f"{zone}.{field}[{mineral_id}]"
+            if not spec.zone_configs[zone].do_reactions:
+                continue
+            for mineral_id, mineral_name in enumerate(mineral_names):
+                group.add_labelled_row(
+                    MineralHeader(mineral_name),
+                    [
+                        self._make_param_cell(
+                            f"{zone}.{field}[{mineral_id}]", group.theme
                         )
+                        for field in MINERAL_PARAMS
+                    ],
+                )
         return group
 
     def _populate_initial(self) -> ThemedGroup | None:
@@ -1542,8 +1769,29 @@ class ParamPanel(QScrollArea):
 
     def _add_param_cell(self, group: ThemedGroup, key: str) -> None:
         """
-        Add the cell for one parameter to `group`, as a free spin-box
-        cell or a pinned cell according to its current bounds.
+        Add the cell for one parameter to `group`'s content, in the
+        next free slot of its grid.
+        """
+        group.add_widget(self._make_param_cell(key, group.theme))
+
+    def _make_param_cell(
+        self, key: str, theme: Theme | None
+    ) -> FreeCell | PinnedCell:
+        """
+        Build the cell for one parameter as a free spin-box cell or a
+        pinned cell according to its current bounds, and register it as
+        the panel's cell for that key.
+
+        The cell is not placed: the caller decides where it goes, which
+        is what lets a labelled row hand all of a zone's cells to the
+        group at once.
+
+        Args:
+            key: The parameter's bounds key.
+            theme: The theme of the group the cell belongs to.
+
+        Returns:
+            The cell, which is also `self._rows[key]`.
         """
         symbol: str = param_symbol(key)
         label: str = param_label(
@@ -1560,12 +1808,12 @@ class ParamPanel(QScrollArea):
             self._rows[key] = pinned_cell
         else:
             free_cell: FreeCell = FreeCell(
-                key, symbol, label, (lo, hi), self._values[key], group.theme
+                key, symbol, label, (lo, hi), self._values[key], theme
             )
             free_cell.value_changed.connect(self._on_value_changed)
             free_cell.edit_requested.connect(self._on_bounds_edit)
             self._rows[key] = free_cell
-        group.add_widget(self._rows[key])
+        return self._rows[key]
 
     def _build_simulation_group(self, period: SimulationPeriod) -> ThemedGroup:
         """

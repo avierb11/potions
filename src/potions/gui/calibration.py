@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from potions.gui.data import GuiInputData, GuiRunResults, SimulationPeriod
+from potions.gui.state import MODE_HYDRO
 from potions.hydro_model import HydrologicalModel
 
 # ==== Constants ==== #
@@ -104,6 +105,10 @@ class CalibrationOutcome:
         simulation: The simulation period the job's record was
             sliced to; the window discards an outcome from another
             period.
+        mode: The mode the job ran in: `MODE_HYDRO` for a hydrology
+            calibration, `MODE_FULL` for a joint hydrology and
+            reactive-transport one.  The window adopts the outcome's
+            parameters into the panel of the matching mode.
     """
 
     error: str | None
@@ -115,6 +120,7 @@ class CalibrationOutcome:
     elapsed_seconds: float
     model_key: str
     simulation: SimulationPeriod | None = None
+    mode: str = MODE_HYDRO
 
 
 class CalibrationWorker(QThread):
@@ -142,6 +148,8 @@ class CalibrationWorker(QThread):
             parameter vector's order.
         terms: The objective terms to optimize, as
             ``"target: metric"`` labels.
+        weights: The per-term coefficients (a term absent here weighs
+            1.0); terms sharing one metric key sum their weights.
         settings: The optimizer options.
         model_key: The key of the model spec the window shows; the
             window discards an outcome from another model.
@@ -160,6 +168,7 @@ class CalibrationWorker(QThread):
         terms: list[str],
         settings: CalibrationSettings,
         model_key: str,
+        weights: dict[str, float] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -167,6 +176,7 @@ class CalibrationWorker(QThread):
         self._input_data: GuiInputData = input_data
         self._bounds: dict[str, tuple[float, float]] = bounds
         self._terms: list[str] = list(terms)
+        self._weights: dict[str, float] = dict(weights or {})
         self._settings: CalibrationSettings = settings
         self._model_key: str = model_key
 
@@ -207,10 +217,10 @@ class CalibrationWorker(QThread):
                 raise ValueError(
                     "No free hydrology parameters to calibrate."
                 )
-            metric_keys: tuple[str, ...] = metric_keys_for_terms(
-                self._terms
+            metric_weights: dict[str, float] = metric_weights_for_terms(
+                self._terms, self._weights
             )
-            if not metric_keys:
+            if not metric_weights:
                 raise ValueError(
                     "No calibratable objective terms are selected."
                 )
@@ -233,7 +243,7 @@ class CalibrationWorker(QThread):
                     forc=self._input_data.forc,
                     meas_streamflow=self._input_data.q_meas,
                     metric=partial(
-                        objective_score, metric_keys=metric_keys
+                        objective_score, metric_weights=metric_weights
                     ),
                     num_threads=-1,
                     polish=self._settings.polish,
@@ -342,34 +352,45 @@ class CalibrationDialog(QDialog):
 
 
 # ==== Functions ==== #
-def metric_keys_for_terms(terms: list[str]) -> tuple[str, ...]:
+def metric_weights_for_terms(
+    terms: list[str],
+    weights: dict[str, float],
+) -> dict[str, float]:
     """
-    Map objective-table terms onto the results' metric keys.
+    Map objective-table terms onto the results' metric keys, weighted.
+
+    Several terms can share one metric key (the hydrology terms all
+    score the streamflow's metrics); their weights sum into that key's
+    weight, so a metric's total coefficient matches the terms that
+    picked it.
 
     Args:
         terms: The terms to map, as ``"target: metric"`` labels.
+        weights: The per-term coefficients (a term absent here weighs
+            1.0).
 
     Returns:
-        The unique metric keys of the terms the calibration supports,
-        in the terms' order.
+        Each calibratable metric key's total weight, in the terms'
+        first-appearance order.
     """
-    keys: list[str] = []
+    totals: dict[str, float] = {}
     for term in terms:
         parts: list[str] = term.split(": ", 1)
         if len(parts) != 2:
             continue
         key: Optional[str] = METRIC_KEYS.get(parts[1])
-        if key is not None and key not in keys:
-            keys.append(key)
-    return tuple(keys)
+        if key is None:
+            continue
+        totals[key] = totals.get(key, 0.0) + weights.get(term, 1.0)
+    return totals
 
 
 def objective_score(
     results: pt.HydroModelResults,
-    metric_keys: tuple[str, ...],
+    metric_weights: dict[str, float],
 ) -> float:
     """
-    The negative equal-weighted sum of a run's selected metrics.
+    The negative weighted sum of a run's selected metrics.
 
     Differential evolution minimizes its objective, so the sum the
     window maximizes is negated here.  A missing or non-finite metric
@@ -377,15 +398,17 @@ def objective_score(
 
     Args:
         results: The run's hydrology results.
-        metric_keys: The objective-function keys to sum.
+        metric_weights: The objective-function keys to sum and each
+            key's coefficient.
 
     Returns:
-        The negated sum of the selected metrics, or infinity when a
-        metric is missing or not finite.
+        The negated weighted sum of the selected metrics, or infinity
+        when a metric is missing or not finite.
     """
     try:
         values: list[float] = [
-            float(results.objective_functions[key]) for key in metric_keys
+            metric_weights[key] * float(results.objective_functions[key])
+            for key in metric_weights
         ]
     except (KeyError, TypeError, ValueError):
         return float("inf")

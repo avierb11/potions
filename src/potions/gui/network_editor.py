@@ -24,6 +24,7 @@ from typing import Callable, TypeAlias, TypeVar
 import potions as pt
 from PySide6.QtCore import QEvent, QObject, Qt  # type: ignore[import-untyped]
 from PySide6.QtWidgets import (  # type: ignore[import-untyped]
+    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -182,6 +183,7 @@ class NetworkDraft:
     exchange: tuple[DraftExchange, ...]
     tst: tuple[DraftTst, ...]
     monod: tuple[DraftMonod, ...]
+    charge_balance: bool = True
 
     def upsert_primary(self, entry: DraftPrimary) -> "NetworkDraft":
         """Replace or append the primary entry; return the new draft."""
@@ -358,6 +360,7 @@ class NetworkDraft:
                 for r in sorted(kinetics.monod_reactions.values(),
                                 key=lambda r: r.mineral_name)
             ),
+            charge_balance=network.charge_balance,
         )
 
     def to_network(self) -> pt.ReactionNetwork:
@@ -428,6 +431,7 @@ class NetworkDraft:
                 )
                 for e in self.exchange
             ],
+            charge_balance=self.charge_balance,
         )
 
 
@@ -844,8 +848,34 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         self._new_button: QPushButton = QPushButton("New…")
         self._new_button.clicked.connect(self._on_new_entry)
         row.addWidget(self._new_button)
+        self._charge_balance_check: QCheckBox = QCheckBox(
+            "Balance charge (Σz·c = 0)"
+        )
+        self._charge_balance_check.setChecked(
+            self._seed_network.charge_balance
+        )
+        self._charge_balance_check.setToolTip(
+            "When off, the H+ conservation row becomes a total-H balance "
+            "instead of electroneutrality, so the solution may carry a net "
+            "charge."
+        )
+        self._charge_balance_check.toggled.connect(
+            self._on_charge_balance_toggled
+        )
+        row.addWidget(self._charge_balance_check)
         row.addStretch(1)
         return row
+
+    def _on_charge_balance_toggled(self, checked: bool) -> None:
+        """
+        Commit the charge-balance toggle to the draft.
+
+        Args:
+            checked: Whether the checkbox is now on.
+        """
+        self._draft = replace(self._draft, charge_balance=checked)
+        self._dirty = True
+        self._refresh_validation()
 
     def _build_browsers(self) -> QWidget:
         """
@@ -1061,6 +1091,9 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         """
         self._draft = NetworkDraft.from_network(network)
         self._dirty = False
+        previously_blocked: bool = self._charge_balance_check.blockSignals(True)
+        self._charge_balance_check.setChecked(network.charge_balance)
+        self._charge_balance_check.blockSignals(previously_blocked)
         self._reload_panes()
 
     def _on_preset_changed(self, _index: int) -> None:

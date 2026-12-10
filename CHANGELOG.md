@@ -31,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   clamped to the screen, and a save while maximized records the
   window's normal geometry instead of the maximized client size.
   `gui_state.json` format version 8 (version 7 files still restore).
+- **Optional charge balance** in the speciation solve:
+  `ReactionNetwork(..., charge_balance=False)` replaces the H⁺
+  conservation row (the charge balance `Σ zᵢ cᵢ = 0`) with an ordinary
+  total-H mass balance, so the solution may carry a net charge.  The
+  default is still `True`, so existing networks and results are
+  unchanged.  The switch reaches `EquilibriumParameters` through
+  `equilibrium_parameters`, is exposed as a checkbox in the network
+  editor, and round-trips through network YAML and pickling.  The YAML
+  field is omitted when it holds the default, keeping existing file
+  bytes and fingerprints stable.
 - **Pre-run model validation** with descriptive, typed errors:
   - New error types in `potions.utils`: `ModelStructureError` and
     `ModelInputError` (both subclass `ValueError` and `HydrologyError`).
@@ -126,8 +136,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **GUI: selectable line-search objectives**: the objective table fits its
   content with no scrollbars, sits top-aligned, and each cell carries a
   checkbox for selecting line-search objectives; the line search optimizes
-  the equal-weighted sum of every selected objective (e.g. NSE + LogNSE +
-  KGE across Q, DOC, DIC, Ca++).
+  a weighted sum of every selected objective (e.g. NSE + LogNSE + KGE
+  across Q, DOC, DIC, Ca++).
+- **GUI: mass-flux (load) objectives and per-term weights**:
+  - A run with measured streamflow now also scores each solute's mass flux
+    (simulated concentration times simulated streamflow) against its
+    measured flux, as extra rows of `RtModelResults.objective_functions`
+    named `"<species> load"`.  Without measured streamflow no load is
+    computable and the run reports none.
+  - The window shows those metrics in a second table below the first — a
+    *Load objectives* heading and a table with a `DOC load`, `Ca++ load`
+    and `DIC load` column — hidden entirely when a run has no load
+    objectives, so a hydrology-only window keeps its one table.  A load
+    objective is opt-in: checking its cell adds it to the line search, and
+    the fallback an unchecked table searches still leaves the load cells
+    out.
+  - Each objective table carries its weights grid beside it, mirroring that
+    table: a labelled column per target and a labelled row per searchable
+    metric, each spin box holding the coefficient (default 1.0, range
+    0–100) of the term at its own crossing, so a search can weigh
+    `5 * NSE(Q) + NSE(DOC) + NSE(DIC)` or switch a term off with 0.
+    Laying the grids beside the tables rather than under them holds the
+    objective panel to the height of its two tables, so a reactive
+    transport run with load objectives shows every metric, value, and
+    weight at once instead of pushing half of them past the window.  The
+    weights are saved with the session: `gui_state.json` format version 10
+    (version 9 files still restore).
+  - In the library the load metrics reuse the same machinery:
+    `evaluate_components` takes `conc_meas` / `conc_sim` frames and its
+    target grammar accepts `"<species>_load"` alongside `"<species>"` and
+    `"q"` (see *Changed*), and every `ObjectiveComponent` now carries a
+    non-negative `weight` that scales its penalty in the composite
+    objective.  `DEFAULT_RT_OBJECTIVE_SPEC` includes a DOC load term.
 - **GUI: static parameters in the range dialog**: the range dialog can make
   a value static and disable the range (the parameter becomes pinned;
   double-click the pinned cell to give it a range again).
@@ -139,6 +179,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the whole job.
 - **GUI: mode-tinted window background**: the window background tints light
   blue in hydrology-only mode and warm in reactive-transport mode.
+- **Pausable differential-evolution calibration of the full model**, in the
+  library and the GUI (the counterpart to the GUI's hydrology-only
+  *Calibrate* job, which is unchanged):
+  - New `RtCalibrationSession` in `potions.calibration` (exported from
+    `potions`, with `start_rt_calibration_session` and
+    `build_calibration_results`): one differential-evolution solver, owned for
+    the whole calibration and advanced one generation at a time by
+    `run_until_paused_or_done()`, with `request_pause()`, `resume()`, and
+    `finish_now()`. A pause is honored only *between* generations, and the
+    solver is never replaced or re-seeded, so a session that paused and
+    resumed ends on exactly the parameters, objective value, and evaluation
+    count it would have reached uninterrupted from the same
+    `CalibrationOptions.seed`. Pass `objective=` (and optionally
+    `evaluate_batch=`) to score points through the caller's own model-run
+    pool instead of the library's.
+  - *Calibrate* with *Hydrology only* off now starts a full-mode calibration
+    instead of refusing: a new dialog asks for generations, population size,
+    and seed, and searches the joint hydrology and reactive-transport bounds
+    the parameter panel shows. One generation is one batch of model runs in
+    the window's warm run pool; the bottom progress strip's bar counts
+    generations, and its *Pause calibration* and *Finish now* buttons stop the
+    job at a generation boundary, resume it, or end it early with the best
+    point found so far. The finished job adopts the best parameters and shows
+    a fresh full run of them, which saves like any other run.
 - **GUI: a reactions page**: full-mode runs gain a ninth figure page
   listing the active network's balanced equations as text — the
   secondary speciation equilibria, the ion exchange equilibrium, and
@@ -147,11 +211,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   arrows aligned in a column.  The page prints the equations only (the
   rate and equilibrium constants stay in the network editor's tables),
   and it is saved with the other pages by *Save run*.
+- **East River Carbon Network preset**: a sixth selectable reaction
+  network, `potions.reactive_transport.common_networks.get_east_river_carbon_network`
+  (key `east_river_carbon` in the GUI's network selector).  It is the
+  SOC / DOC / calcite showcase network extended with the hypothetical
+  `Pyrite_Simple(s)` mineral: a database TST reaction that dissolves
+  into `H+` alone — iron, sulfate, and oxygen deliberately ignored —
+  pairing a sentinel solubility constant (log10 K = 300) with an empty
+  forward-rate dependence so the dissolution driving term stays pinned
+  at 1 and the acidity input stays calibratable through the usual
+  per-mineral kinetic parameters.
+- **`MassCouplingMatrix`** in `potions.common_types`: the type of the matrices
+  that couple reactive-transport zones.  It is a branded `ndarray` whose
+  entries are the donor/receiver area ratios `s_d / s_r` per graph edge (zero
+  where the zones are unconnected), so handing the plain 0/1 adjacency to the
+  reactive-transport driver is a `mypy` error instead of a silent loss of
+  solute (see *Changed*).  `HydrologicalModel.lat_mat_scaled` /
+  `vert_mat_scaled` build it, and `run_zone_steps` now asks for it.
+- **Reactive-transport mass-conservation tests** in
+  `src/potions/tests/test_rt_mass_conservation.py`: a conservative tracer
+  (chloride, with reactions and speciation switched off) injected at one
+  concentration in every zone, and in precipitation, must stay at that
+  concentration in every zone and deliver its full molar load to the river —
+  under a hillslope/riparian split of 9 to 1, at the 3-to-2 split the
+  calibration GUI fits at its midpoint bound, and under two surface columns
+  aggregating into one ground zone at 0.7 / 0.3.  An equal-area case pins that
+  the fix is behaviour-neutral for equal-split models, and a slow test runs
+  `mypy` over both spellings of the coupling call to prove the wrong one is
+  refused.
 
 ### Changed
 
 > **Breaking changes** — the following alter public behavior or APIs.
 
+- **The `{mineral}_rate_{zone}` result columns are now reported per unit
+  area of each zone's own footprint (mol per m² of that zone's area per
+  day), not per liter of its water (mol per L per day).** The zone solver
+  still computes the rate per liter of the zone's water; the model
+  multiplies that per-liter rate by the same row's zone water storage
+  (mm, under the 1 mm × 1 m² = 1 L convention) before writing the column.
+  No new columns and no scale factor — the value is per m² of the zone's
+  *own* area. Old saved runs and pickles hold the per-liter value and
+  will be misread as mol per m² per day; no migration is provided.
 - Model runs **write to disk by default** (see *Added*). Opt out per call with
   `save_results=False` / `write_time_series_results=False`.
 - `run_batch`'s `write_time_series_results` was `bool = False` (off) and is
@@ -178,6 +279,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Multi-zone runs with unequal `scales` will therefore produce different
   (correct) discharge than before. Single-zone models (`scales=[1.0]`) are
   numerically unchanged.
+- **Inter-zone solute masses are now area-weighted, matching inter-zone water
+  fluxes** — the same convention as the previous entry, now applied to
+  reactive transport. The reactive-transport driver coupled zones with the plain
+  0/1 adjacency while dividing by area-weighted inflow, so a lateral edge from
+  donor `d` to receiver `r` handed over only `s_r / s_d` of the donor's moles.
+  On a hillslope nine times the area of its riparian zone, a conservative tracer
+  injected at 1.00e-3 in every zone settled at 1.34e-4 (`surface_rp`) and
+  1.61e-4 (`ground_rp`), about one-sixth of the molar load the catchment's
+  discharge should carry reached the river, and two surface columns aggregating
+  into one ground zone *created* solute (the receiving zone climbed to 1.41e-3).
+  `run_zone_steps` now takes `lat_mat_scaled` / `vert_mat_scaled`, typed as
+  `MassCouplingMatrix`, so passing the adjacency is a type error at every call
+  site rather than a quiet one. A tracer now holds its injected concentration in
+  every zone and delivers its whole load to the river. Models with unequal
+  `scales` therefore produce different (correct) solute concentrations than
+  before, and solute parameters calibrated against the old coupling will need
+  re-calibrating. `scales=[1.0]` and equal-split models are numerically
+  unchanged; the GUI is *not* one of them, because its catchment split is itself
+  a calibrated parameter (`proportion.1`, which `hydro_from_array` reads as the
+  model's area fractions, `hydro_model.py:1587-1633`), so a GUI run whose fitted
+  split is unequal shifts — the midpoint objectives pinned in
+  `src/potions/tests/test_gui.py` and `baseline_midpoint.json` are re-recorded
+  for that reason. The outgoing-mass buffers (`lat_mass_init` / `vert_mass_init`, and
+  the coupling rows in the failed-step resume payload) are unchanged: they stay
+  in the donor's own-area units, the area weight being applied when a receiving
+  zone reads them, which is what makes resuming an interrupted Gauss-Seidel sweep
+  reproduce an uninterrupted one.
 - Partition scales must now be **strictly positive** (previously
   non-negative): a zero-area zone would make the donor/receiver ratio
   undefined. `ModelStructureError` is raised for `s <= 0`.
@@ -228,6 +356,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   disabled no longer carry their (always zero) rate columns, so the RT
   `simulation.csv` and `results.pkl` shrink by one rate column per mineral
   per non-reacting zone.
+- **`calibrate(...)` no longer applies SciPy's own polish, and pins the
+  population update to `"deferred"`.** `calibrate` is now one
+  `RtCalibrationSession` run to completion, so a
+  `CalibrationOptions.polish` of `True` is ignored (SciPy's L-BFGS-B polish is
+  never run) and `CalibrationOptions.updating` is ignored in favour of
+  `"deferred"`, which is what makes one generation one batch of evaluations.
+  Local refinement is the library's wave search: pass the result to
+  `polish(...)` (the GUI's *Line search* does the same job). A calibrated
+  vector from a previous release may therefore differ from the one this
+  release's `calibrate` finds.
+- **Objective components are weighted, and `evaluate_components` takes
+  solute frames.** `ObjectiveComponent` gains a `weight` field (default
+  1.0, must be non-negative) that scales its term in the composite, which
+  is now the sum of `weight * (1 - value) ** power` over the spec's
+  components.  `evaluate_components` replaces its `doc_meas` / `doc_sim`
+  series with `conc_meas` / `conc_sim` DataFrames and scores each component
+  against the target its spec names — `"q"`, `"<species>"`, or
+  `"<species>_load"` (mass flux: the concentration series times the matching
+  streamflow series) — resolved by the new public
+  `resolve_target_series`.  `RtModelResults.objective_functions`
+  correspondingly gains one `"<species> load"` row per species whenever the
+  run had measured streamflow, so a run's objectives DataFrame is longer
+  than a previous release's.
 - **The calibration GUI's chrome is reorganized.** The window's header
   row is replaced by standard window chrome: a **File menu** (*Load
   data…*, *Load network file…*, *Save network as…*, *Edit network…*);
@@ -262,6 +413,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `potions.common_types` as a backward-compatibility re-export —
   including for unpickling `results.pkl` files written before the
   move, which record the old `potions.common_types` class paths.
+- **The calibration GUI's parameter panel is compressed.** *Hydrology* and
+  *Reactive transport* now reserve a narrow column left of their five
+  parameter columns and put each row's name in it — a zone's color chip and
+  label beside that zone's parameters, and each mineral's name indented under
+  the zone whose row it continues — instead of a full-width header row above
+  every block of cells.  A zone's parameters wrap onto as many rows as they
+  need and its label spans them, so the panel reads as one row per zone: the
+  default model drops from 12 grid rows to 6 in *Hydrology* and from 48 to 24
+  in *Reactive transport*, with the cell widths (and so the panel's width)
+  unchanged.  The labels stay undecorated, so a row's name
+  reads as the grid's gutter rather than as one more cell, and the cell row
+  banding is counted over cell rows alone so the labels no longer shift it.
+  *Catchment proportion* and *Initial state* hold too few parameters to name
+  row by row and keep the plain grid, as do the *Plots* group's sections.
 
 ### Fixed
 
@@ -285,6 +450,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   combos, buttons and checkboxes), so a narrow window squeezes the row —
   clipped text stays available in tooltips and combo popups — and the
   window's minimum (roughly 1150 px) fits inside its default size.
+- **GUI: a restored session could open with its figures hidden**: the
+  saved dock-layout blob replays the saved session's per-dock hidden
+  flags onto the freshly built figure docks (and stale entries for docks
+  this session never built scramble the merge further), so a run saved
+  with the figure strip closed — or with any dock closed and a stale
+  entry in the blob — reopened with every dock hidden, an empty central
+  widget, *View* toggles lying about it, and *Reset dock layout* unable
+  to help (it looks for "the first dock still open" and found none). The
+  restored layout now keeps the blob's sizes and tab order but re-syncs
+  each dock's open state with its *View* toggle, which is the state that
+  actually survives a save/restore round trip.
+- **GUI: *Calibrate* was grayed out at startup**: the action is created
+  disabled and only re-synced by job-finish handlers and the mode
+  toggle, none of which run when a saved run is restored (the restored
+  mode checkbox is signal-blocked), so a restored session — in either
+  mode — had to flip *Hydrology only* back and forth before *Calibrate*
+  became available. The shared apply path now re-syncs it alongside the
+  run button.
 
 ### Performance
 

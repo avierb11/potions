@@ -1,7 +1,7 @@
-from typing import Callable, Optional
+from typing import Callable
 
 import numpy as np
-from pandas import Series
+from pandas import DataFrame, Series
 
 from .common_types import ObjectiveComponent, ObjectiveSpec
 
@@ -202,65 +202,130 @@ def component_value(
     return METRIC_REGISTRY[comp.metric](meas, sim)
 
 
+def resolve_target_series(
+    target: str,
+    q_meas: Series,
+    q_sim: Series,
+    conc_meas: DataFrame | None,
+    conc_sim: DataFrame | None,
+    target_species: str,
+) -> tuple[Series, Series]:
+    """Select the measured / simulated series pair one objective target scores.
+
+    The target grammar:
+
+    * ``"q"`` -> ``(q_meas, q_sim)``;
+    * ``"<name>"`` -> the named solute's measured column and its simulated
+      ``{name}_riv`` column;
+    * ``"<name>_load"`` -> the solute's mass flux, concentration times
+      streamflow, on both sides.
+
+    The legacy ``"doc"`` / ``"doc_load"`` targets resolve to the
+    ``target_species`` solute and its load.
+
+    Args:
+        target: The component's target name.
+        q_meas: The observed streamflow.
+        q_sim: The simulated streamflow, aligned with ``q_meas``.
+        conc_meas: The measured river concentrations (one column per
+            solute); required by every solute target.
+        conc_sim: The simulated river concentrations, holding ``{name}_riv``
+            columns; required by every solute target.
+        target_species: The solute ``"doc"`` / ``"doc_load"`` stand for.
+
+    Returns:
+        The ``(measured, simulated)`` series pair for the target.
+
+    Raises:
+        ValueError:
+            Raised for an unknown target, for a solute target when one of
+            the concentration frames is missing, or when the frames lack
+            the target's columns.
+    """
+    if target == "doc":
+        target = target_species
+    elif target == "doc_load":
+        target = f"{target_species}_load"
+
+    if target == "q":
+        return q_meas, q_sim
+
+    is_load: bool = target.endswith("_load")
+    species: str = target[: -len("_load")] if is_load else target
+
+    if conc_meas is None or conc_sim is None:
+        raise ValueError(
+            f"Component target {target!r} requires measured and simulated "
+            "concentration frames; pass `conc_meas` / `conc_sim`."
+        )
+    if species not in conc_meas.columns:
+        raise ValueError(
+            f"Component target {target!r} names species {species!r}, which "
+            f"is not a column of the measured concentrations "
+            f"({list(conc_meas.columns)})."
+        )
+    sim_column: str = f"{species}_riv"
+    if sim_column not in conc_sim.columns:
+        raise ValueError(
+            f"Component target {target!r} needs the simulated column "
+            f"{sim_column!r}, which is not in the simulation "
+            f"({list(conc_sim.columns)})."
+        )
+
+    meas: Series = conc_meas[species]
+    sim: Series = conc_sim[sim_column]
+    if is_load:
+        meas = meas * q_meas
+        sim = sim * q_sim
+    return meas, sim
+
+
 def evaluate_components(
     spec: "ObjectiveSpec",
     q_meas: Series,
     q_sim: Series,
-    doc_meas: Optional[Series] = None,
-    doc_sim: Optional[Series] = None,
+    conc_meas: DataFrame | None = None,
+    conc_sim: DataFrame | None = None,
     target_species: str = "DOC",
 ) -> float:
     """Evaluate the composite objective defined by ``spec`` against a
-    measured / simulated streamflow pair and (optionally) a measured /
-    simulated solute-concentration pair.
+    measured / simulated streamflow pair and (optionally) measured /
+    simulated solute-concentration frames.
 
-    Each :class:`ObjectiveComponent` selects a series from these inputs:
+    Each :class:`ObjectiveComponent` selects its series pair through
+    :func:`resolve_target_series`: streamflow (``"q"``), a named solute's
+    concentration (``"<name>"``), or that solute's mass flux
+    (``"<name>_load"``, conc * q).  ``"doc"`` and ``"doc_load"`` are
+    aliases of the ``target_species`` solute and its load.
 
-    * ``target == "q"`` uses ``(q_meas, q_sim)``;
-    * ``target == "doc"`` uses ``(doc_meas, doc_sim)``;
-    * ``target == "doc_load"`` uses ``(doc_meas * q_meas, doc_sim * q_sim)``.
-
-    The sum of ``(1 - value) ** power`` over every component is returned.
-    A perfect fit yields zero.
+    The weighted sum of ``weight * (1 - value) ** power`` over every
+    component is returned.  A perfect fit yields zero.
 
     Args:
         spec: The specification of the objective terms to combine.
         q_meas: The observed streamflow.
         q_sim: The simulated streamflow, aligned with ``q_meas``.
-        doc_meas: The observed solute concentration (required by any
-            ``"doc"`` or ``"doc_load"`` component).
-        doc_sim: The simulated solute concentration, aligned with
-            ``doc_meas``.
-        target_species: The name of the solute species, used only to
-            populate the error message when a doc series is missing.
+        conc_meas: The measured river concentrations, one column per
+            solute (required by any solute or load component).
+        conc_sim: The simulated river concentrations, holding a
+            ``{name}_riv`` column per solute (required by any solute or
+            load component).
+        target_species: The name of the solute species ``"doc"`` and
+            ``"doc_load"`` stand for.
+
+    Raises:
+        ValueError:
+            Raised when a component names an unknown target or its series
+            are missing (see :func:`resolve_target_series`).
     """
     weights: Series = q_meas
     total: float = 0.0
     for comp in spec.components:
-        if comp.target == "q":
-            meas: Series = q_meas
-            sim: Series = q_sim
-        elif comp.target == "doc":
-            if doc_meas is None or doc_sim is None:
-                raise ValueError(
-                    f"Component {comp.metric!r} requires a {target_species!r} "
-                    "concentration series; provide `doc_meas` / `doc_sim`."
-                )
-            meas = doc_meas
-            sim = doc_sim
-        elif comp.target == "doc_load":
-            if doc_meas is None or doc_sim is None:
-                raise ValueError(
-                    f"Component {comp.metric!r} requires a {target_species!r} "
-                    "concentration series; provide `doc_meas` / `doc_sim`."
-                )
-            meas = doc_meas * q_meas
-            sim = doc_sim * q_sim
-        else:
-            raise ValueError(f"Unknown target: {comp.target!r}")
-
+        meas, sim = resolve_target_series(
+            comp.target, q_meas, q_sim, conc_meas, conc_sim, target_species
+        )
         val: float = component_value(meas, sim, weights, comp)
-        total += (1.0 - val) ** comp.power
+        total += comp.weight * (1.0 - val) ** comp.power
 
     return total
 

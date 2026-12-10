@@ -186,8 +186,16 @@ def synthetic_rt_sim(
 
 def synthetic_results(
     input_data: gui_data.GuiInputData,
+    load_rows: bool = False,
 ) -> tuple[pt.HydroModelResults, pt.RtModelResults]:
-    """Synthetic hydrology and reactive-transport results objects."""
+    """
+    Synthetic hydrology and reactive-transport results objects.
+
+    With `load_rows` the reactive objectives also carry the per-species
+    mass-flux rows a run with measured streamflow reports, interleaved
+    the way a real run reports them (each species' concentration row
+    followed by that species' load row).
+    """
     index: pd.Index = input_data.forc.precip.index
     zones: list[str] = list(input_data.spec.zones)
     snow_zones: list[str] = list(input_data.spec.snow_zones)
@@ -200,6 +208,9 @@ def synthetic_results(
         ),
         zone_names=zones,
     )
+    targets: list[str] = ["DOC", "DIC", "Ca++"]
+    if load_rows:
+        targets = ["DOC", "DOC load", "DIC", "DIC load", "Ca++", "Ca++ load"]
     rt: pt.RtModelResults = pt.RtModelResults(
         simulation=synthetic_rt_sim(
             index,
@@ -209,8 +220,8 @@ def synthetic_results(
         ),
         objective_functions=pd.DataFrame(
             {
-                species: [0.5 + 0.1 * i for i in range(len(METRIC_NAMES))]
-                for species in ["DOC", "DIC", "Ca++"]
+                target: [0.5 + 0.1 * i for i in range(len(METRIC_NAMES))]
+                for target in targets
             },
             index=METRIC_NAMES,
         ).T,
@@ -285,33 +296,92 @@ def midpoint_vector(input_data: gui_data.GuiInputData) -> np.ndarray:
 # it (localization and proof: ledger, task 11).  Pinned here at
 # full precision; the run is deterministic, so test_midpoint_run
 # compares against these values at rel=1e-9.
+#
+# Re-recorded again for the area-weighted solute coupling fix.  The
+# values above encoded the defect: the reactive-transport driver
+# crossed zone edges with the 0/1 adjacency matrices while the water
+# crossed them with the area-weighted matrices (`s_d / s_r`), so a
+# riparian zone received 1/1.5 of the moles its water inflow carried
+# at this catchment's calibrated 0.6 / 0.4 hillslope-riparian split
+# (`proportion.1` is a fitted hydro parameter, so the GUI run's area
+# split is 0.6 / 0.4 at the midpoint bound, not 1/6 each).  Only the
+# riparian and river rows move: the GUI geometry's single non-zero
+# lateral edge is `ground_hs -> ground_rp`, and the river takes its
+# concentration from `ground_rp`.  Per-column SHA-256 localization
+# (ledger: gui_probe_base.txt / gui_probe_head.txt) confirms every
+# other reactive column, and the whole hydrology simulation, is
+# bit-identical; the donor mean is untouched (DOC_ground_hs
+# 2.530185e-3 in both), and DOC_ground_rp/DOC_riv rise 1.14x, the
+# expected mix of an unweighted vertical inflow with a now 1.5x-
+# weighted lateral one.  Mass balance for this exact split is proven
+# independently by tests/test_rt_mass_conservation.py
+# (test_uniform_tracer_is_conserved_at_the_catchment_proportion_split).
 RECORDED_RT_OBJECTIVES: dict[str, dict[str, float]] = {
     "DOC": {
-        "kge": -39.46019316723981,
-        "log_kge": -22.956510700231803,
-        "nse": -4490.633365881205,
-        "log_nse": -4327.648745610105,
-        "bias": 37.58628058112267,
-        "spearman_rho": 0.10428413876788405,
-        "r_squared": 0.0022336319882841804
+        "kge": -45.855674234682176,
+        "log_kge": -27.27503221889796,
+        "nse": -5926.761916103405,
+        "log_nse": -5678.864092578042,
+        "bias": 43.08933605166873,
+        "spearman_rho": 0.1139512008014295,
+        "r_squared": 0.002704531594436033
     },
     "DIC": {
-        "kge": -4.855306341392926,
-        "log_kge": -4.160813100690826,
-        "nse": -297.7006248035903,
-        "log_nse": -281.20760980171184,
-        "bias": 2.505904979193234,
-        "spearman_rho": 0.030765726114249017,
-        "r_squared": 0.00153195304613059
+        "kge": -6.38232460048649,
+        "log_kge": -5.478022190157677,
+        "nse": -449.92600005184386,
+        "log_nse": -420.01656001327734,
+        "bias": 3.0861356209247566,
+        "spearman_rho": 0.03625358053899998,
+        "r_squared": 0.0012539303226149622
     },
     "Ca++": {
-        "kge": -4.347626716551775,
-        "log_kge": -3.8330726417149155,
-        "nse": -149.55663151179246,
-        "log_nse": -144.9943038130825,
-        "bias": 2.1113714014208607,
-        "spearman_rho": 0.0680251942572137,
-        "r_squared": 0.0014945029868255186
+        "kge": -5.3322330640274735,
+        "log_kge": -4.692218058276584,
+        "nse": -212.56880107311594,
+        "log_nse": -205.04126831139064,
+        "bias": 2.5375855714968516,
+        "spearman_rho": 0.07528287768190253,
+        "r_squared": 0.0018606193719919739
+    },
+}
+
+# The re-recorded mass-flux objectives of the same default midpoint
+# run.  These rows came with the load objective terms, so they post-
+# date the on-disk baseline fixture (which holds concentration rows
+# only): test_midpoint_run pins them at rel=1e-9 against this dict,
+# and the concentration rows keep their second check against the
+# fixture.  Re-recorded for the area-weighted solute coupling fix,
+# for the reason given above RECORDED_RT_OBJECTIVES; the rank-order
+# metrics (`spearman_rho`) are unchanged, since the riparian and
+# river series moved by a smooth factor rather than reshuffling.
+RECORDED_LOAD_OBJECTIVES: dict[str, dict[str, float]] = {
+    "DOC load": {
+        "kge": -0.26855852680952874,
+        "log_kge": -0.2108655860088111,
+        "nse": -0.054289193764621047,
+        "log_nse": -0.05475838155169854,
+        "bias": -0.24149364037513044,
+        "spearman_rho": 0.14126084138727255,
+        "r_squared": 0.000982679003999578
+    },
+    "Ca++ load": {
+        "kge": -0.6275576347528626,
+        "log_kge": -0.3558711491381341,
+        "nse": -0.5454165385996139,
+        "log_nse": -0.5687885690315051,
+        "bias": -0.8973675561353249,
+        "spearman_rho": -0.017171064763052114,
+        "r_squared": 0.0002420711773517262
+    },
+    "DIC load": {
+        "kge": -0.643224257758966,
+        "log_kge": -0.3720404591627071,
+        "nse": -0.4110233284567093,
+        "log_nse": -0.44207902605719274,
+        "bias": -0.8796979254803947,
+        "spearman_rho": -0.004802840404026094,
+        "r_squared": 3.050208830759815e-07
     },
 }
 
@@ -326,6 +396,16 @@ def load_baseline() -> Any:
     untyped JSON, so the parsed value comes back as `Any`; each use
     below reads a known key and compares it with a float, so the
     looseness stays at this one boundary.
+
+    It was re-recorded a second time for the area-weighted solute
+    coupling fix, together with `RECORDED_RT_OBJECTIVES`: the old
+    fixture values encoded the unweighted (0/1 adjacency) solute
+    transfer, and the DOC KGE moved further than the fixture's
+    deliberately loose band can absorb.  With both pins on the
+    corrected values this fixture guards the file and the run's
+    stability; the physical guard that the coupling is area-consistent
+    lives in tests/test_rt_mass_conservation.py, which is
+    parameter-free.
     """
     path: Path = Path(__file__).parent / "baseline_midpoint.json"
     return json.loads(path.read_text())
@@ -336,6 +416,7 @@ def full_state(
     save_history: bool = False,
     mode: str = MODE_FULL,
     objective_terms: list[str] | None = None,
+    objective_weights: dict[str, float] | None = None,
     model_key: str = model_specs.DEFAULT_MODEL_KEY,
     network_fingerprint: str | None = None,
     window_maximized: bool = False,
@@ -357,6 +438,7 @@ def full_state(
         save_history=save_history,
         mode=mode,
         objective_terms=objective_terms,
+        objective_weights=dict(objective_weights or {}),
         model_key=model_key,
         network_fingerprint=network_fingerprint,
         window_maximized=window_maximized,
@@ -919,8 +1001,12 @@ class TestGuiStateRoundTrip:
         # The main vertical splitter's two sections: the figure and
         # the lower (table-and-parameters) row.
         assert raw["splitter_sizes"] == [300, 600]
-        # Version 9's dock-layout field: present even when unset.
+        # The dock-layout field (added in version 9): present even
+        # when unset.
         assert raw["dock_state"] is None
+        # The objective weight coefficients (added in version 10):
+        # present even when no spin box was touched.
+        assert raw["objective_weights"] == {}
 
     def test_legacy_three_size_splitter(
         self, input_data: gui_data.GuiInputData
@@ -1128,6 +1214,40 @@ class TestGuiStateRoundTrip:
         assert raw["objective_terms"] is None
         assert GuiState.from_dict(raw) == bare
 
+    def test_state_objective_weights_roundtrip(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """The weight coefficients survive the state file round trip."""
+        state = full_state(
+            input_data,
+            objective_terms=["Streamflow: KGE", "DOC load: NSE"],
+            objective_weights={"Streamflow: KGE": 5.0, "DOC load: NSE": 0.25},
+        )
+        raw: dict[str, object] = state.to_dict()
+        assert raw["objective_weights"] == {
+            "Streamflow: KGE": 5.0,
+            "DOC load: NSE": 0.25,
+        }
+        assert GuiState.from_dict(raw) == state
+
+        # A state with no weights (the default) records and restores an
+        # empty mapping, which means every term weighs 1.0.
+        bare = full_state(input_data)
+        raw = bare.to_dict()
+        assert raw["objective_weights"] == {}
+        assert GuiState.from_dict(raw).objective_weights == {}
+
+    def test_legacy_v9_without_objective_weights(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A version-9 state file (no weight field) still loads."""
+        raw: dict[str, object] = full_state(input_data).to_dict()
+        raw["version"] = 9
+        del raw["objective_weights"]
+        restored = GuiState.from_dict(raw)
+        # v10 accepts v9 files: every term keeps the default weight.
+        assert restored.objective_weights == {}
+
     def test_state_column_map_roundtrip(
         self, input_data: gui_data.GuiInputData
     ) -> None:
@@ -1274,6 +1394,16 @@ class TestFromDictErrors:
             (
                 {"mode": 1},
                 "gui_state.json 'mode' must be 'full' or 'hydro', got 1.",
+            ),
+            (
+                {"objective_weights": "heavy"},
+                "gui_state.json 'objective_weights' must be a mapping of "
+                "objective terms to numbers, got 'heavy'.",
+            ),
+            (
+                {"objective_weights": {"Streamflow: KGE": "heavy"}},
+                "gui_state.json 'objective_weights' must map every objective "
+                "term to a number, got 'Streamflow: KGE': 'heavy'.",
             ),
         ],
     )
@@ -3530,7 +3660,7 @@ class TestRateFigure:
         assert len(fig.axes) == 1
         ax: Axes = fig.axes[0]
         assert ax.get_title() == f"Reaction rates ({self.MINERAL})"
-        assert ax.get_ylabel() == "Reaction rate (mol/L/day)"
+        assert ax.get_ylabel() == "Reaction rate (mol/m²/day)"
 
     def test_one_line_per_reacting_zone(
         self, input_data: gui_data.GuiInputData
@@ -4174,7 +4304,7 @@ class TestRiverConcentrationsFigure:
 
 
 class TestObjectiveTable:
-    """The objective table's rows, labels, and empty cases."""
+    """The objective table's and load table's rows, labels, and empty cases."""
 
     def _hydro(self) -> pd.Series:
         return pd.Series(
@@ -4190,6 +4320,13 @@ class TestObjectiveTable:
             },
             index=METRIC_NAMES,
         ).T
+
+    def _rt_with_loads(self) -> pd.DataFrame:
+        """The species rows plus the mass-flux rows the model adds."""
+        rt: pd.DataFrame = self._rt()
+        loads: pd.DataFrame = rt.copy()
+        loads.index = pd.Index([f"{species} load" for species in rt.index])
+        return pd.concat([rt, loads])
 
     def test_full_table(self) -> None:
         table = gui_plots.build_objective_table(self._hydro(), self._rt())
@@ -4225,6 +4362,24 @@ class TestObjectiveTable:
         assert table.shape == (7, 0)
         assert list(table.index) == list(METRIC_LABELS.values())
 
+    def test_load_rows_move_to_the_load_table(self) -> None:
+        """The concentration table keeps species only; loads go below it."""
+        rt: pd.DataFrame = self._rt_with_loads()
+        table = gui_plots.build_objective_table(self._hydro(), rt)
+        assert list(table.columns) == ["Streamflow", "DOC", "DIC", "Ca++"]
+
+        load_table = gui_plots.build_load_objective_table(rt)
+        assert list(load_table.index) == list(METRIC_LABELS.values())
+        assert list(load_table.columns) == ["DOC load", "DIC load", "Ca++ load"]
+        assert load_table.loc["KGE", "DOC load"] == pytest.approx(0.5)
+        assert load_table.loc["R\u00b2", "Ca++ load"] == pytest.approx(1.1)
+
+    def test_load_table_is_empty_without_load_rows(self) -> None:
+        """A run with no measured streamflow reports no load columns."""
+        table = gui_plots.build_load_objective_table(self._rt())
+        assert table.shape == (7, 0)
+        assert list(table.index) == list(METRIC_LABELS.values())
+        assert gui_plots.build_load_objective_table(None).shape == (7, 0)
 
 
 # ------------------------------------------------------------------ #
@@ -4255,8 +4410,17 @@ class TestEndToEnd:
 
         rt_objectives: pd.DataFrame | None = rt.objective_functions
         assert rt_objectives is not None
-        assert rt_objectives.shape == (3, 7)
-        assert list(rt_objectives.index) == ["DOC", "Ca++", "DIC"]
+        # Every measured river species contributes its concentration
+        # row followed by its mass-flux row.
+        assert rt_objectives.shape == (6, 7)
+        assert list(rt_objectives.index) == [
+            "DOC",
+            "DOC load",
+            "Ca++",
+            "Ca++ load",
+            "DIC",
+            "DIC load",
+        ]
         assert list(rt_objectives.columns) == METRIC_NAMES
 
         # Every metric is finite, including the log-transformed
@@ -4276,30 +4440,36 @@ class TestEndToEnd:
             hashlib.sha256(hydro.simulation.to_csv().encode()).hexdigest()
             == baseline["hydro_sim_sha256"]
         )
-        # The reactive objectives are pinned twice: against the
-        # in-test re-record at rel=1e-9 (the run is deterministic, so
-        # this is the effective regression guard) and against the
-        # on-disk fixture, which guards the file itself (the fixture
-        # was re-recorded with the same values by this task).
+        # The reactive objectives are pinned against the in-test
+        # re-records at rel=1e-9 (the run is deterministic, so this is
+        # the effective regression guard), and the concentration rows
+        # are pinned again against the on-disk fixture, which guards
+        # the file itself (the fixture was re-recorded with the same
+        # values by task 11, and predates the mass-flux rows).
         for species in rt_objectives.index:
+            species_name: str = str(species)
+            recorded: dict[str, dict[str, float]] = (
+                RECORDED_LOAD_OBJECTIVES
+                if species_name.endswith(" load")
+                else RECORDED_RT_OBJECTIVES
+            )
             for metric in rt_objectives.columns:
-                species_name: str = str(species)
                 metric_name: str = str(metric)
                 value: float = float(
                     rt_objectives.loc[[species_name], [metric_name]]
                     .to_numpy()[0, 0]
                 )
+                new_value: float = recorded[species_name][metric_name]
+                assert value == pytest.approx(new_value, rel=1e-9)
+                if species_name.endswith(" load"):
+                    continue
                 old_value: float = float(
                     baseline["rt_objectives"][species_name][metric_name]
                 )
-                new_value: float = RECORDED_RT_OBJECTIVES[
-                    species_name
-                ][metric_name]
                 if np.isnan(old_value):
                     assert np.isnan(new_value)
                     assert np.isnan(value)
                 else:
-                    assert value == pytest.approx(new_value, rel=1e-9)
                     assert value == pytest.approx(
                         old_value,
                         abs=max(0.125, 0.05 * abs(old_value)),
@@ -5892,8 +6062,9 @@ class TestExchangeInit:
 class TestNetworkSpecs:
     """The curated reaction-network registry."""
 
-    def test_registry_has_the_five_networks_in_order(self) -> None:
+    def test_registry_has_the_six_networks_in_order(self) -> None:
         assert list(network_specs.NETWORK_SPECS) == [
+            "east_river_carbon",
             "soc_calcite",
             "carbon",
             "simple_carbon",
@@ -5911,6 +6082,7 @@ class TestNetworkSpecs:
             key: spec.display_name
             for key, spec in network_specs.NETWORK_SPECS.items()
         } == {
+            "east_river_carbon": "East River Carbon Network",
             "soc_calcite": "East River SOC / DOC / calcite",
             "carbon": "Carbon (SOC, no calcite)",
             "simple_carbon": "Simple carbon (DOC + SOC)",
@@ -5922,6 +6094,7 @@ class TestNetworkSpecs:
         from potions.reactive_transport.common_networks import (
             get_carbon_network,
             get_chloride_network,
+            get_east_river_carbon_network,
             get_simple_carbon_adsorption_network,
             get_simple_carbon_network,
             get_soc_calcite_network,
@@ -5932,6 +6105,7 @@ class TestNetworkSpecs:
             for key, spec in network_specs.NETWORK_SPECS.items()
         }
         assert builders == {
+            "east_river_carbon": get_east_river_carbon_network,
             "soc_calcite": get_soc_calcite_network,
             "carbon": get_carbon_network,
             "simple_carbon": get_simple_carbon_network,
@@ -6344,3 +6518,26 @@ class TestNetworkDraft:
         errors, warnings = gui_network_editor.draft_validation(draft)
         assert errors == []
         assert warnings == [f"W1: {self.W1_MESSAGE}"]
+
+    def test_charge_balance_round_trips_through_draft(self) -> None:
+        """The switch is seeded from the network and rebuilt unchanged."""
+        network: pt.ReactionNetwork = get_carbon_network()
+        on_draft: gui_network_editor.NetworkDraft = (
+            gui_network_editor.NetworkDraft.from_network(network)
+        )
+        assert on_draft.charge_balance is True
+        assert on_draft.to_network().charge_balance is True
+
+        off_network: pt.ReactionNetwork = pt.ReactionNetwork(
+            primary_aqueous=list(network.primary_aqueous),
+            mineral=list(network.mineral),
+            secondary=list(network.secondary),
+            mineral_kinetics=network.mineral_kinetics,
+            exchange_species=list(network.exchange_species),
+            charge_balance=False,
+        )
+        off_draft: gui_network_editor.NetworkDraft = (
+            gui_network_editor.NetworkDraft.from_network(off_network)
+        )
+        assert off_draft.charge_balance is False
+        assert off_draft.to_network().charge_balance is False

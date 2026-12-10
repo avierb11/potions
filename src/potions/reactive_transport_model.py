@@ -26,6 +26,7 @@ from .common_types import (
     ChemicalState,
     DerivedSpecies,
     ForcingData,
+    MEAS_STREAMFLOW_COLUMN,
     RtZoneConfiguration,
 )
 from .hydro_results import HydroModelResults
@@ -949,6 +950,56 @@ class ReactiveTransportModel(HydrologicalModel):
         failed_dir: str | None = None,
         step_index: int = 0,
     ) -> list[RtStep]:
+        """Advance every reactive-transport zone one time step, coupled by Gauss-Seidel.
+
+        Zones are stepped in evaluation order; each zone's incoming concentration is
+        the moles exported by the zones already solved this step, divided by the water
+        entering it.
+
+        Mass and water must cross each graph edge with the *same* area factor, so the
+        coupling matrices handed to `run_zone_steps` are the area-weighted pair
+        `lat_mat_scaled` / `vert_mat_scaled`: an edge `d -> r` carries `s_d / s_r`,
+        exactly as `HydrologicalModel` uses them when it builds `HydroStep.q_in`.
+        Passing the 0/1 adjacency `lat_mat` / `vert_mat` instead would weight the
+        inflow but not the moles, losing `1 - s_r / s_d` of the donor's load on every
+        unequal-area edge; the `MassCouplingMatrix` parameter type rejects that at
+        check time.
+
+        The `lat_mass_solved` / `vert_mass_solved` buffers - and the copies of them in
+        the `failure` payload - hold **donor-area** mole rows: the area weight is
+        applied when a receiver reads them, so resuming an interrupted sweep with
+        `lat_mass_init` / `vert_mass_init` reproduces an uninterrupted sweep unchanged.
+
+        Args:
+            model (dict[str, RtZone]): The reactive-transport zones, in evaluation
+                order.
+            state (NDArray): The `(num_zones, num_species)` state each zone steps from.
+            ds (Iterable[RtForcing]): Per-zone forcing for this step, in the same
+                order as `model`.
+            dt_days (float): Length of the step in days.
+            verbose (bool): Print rescued-step and solver diagnostics. Defaults to
+                False.
+            failed_dir (str | None): Directory for the repro dump written when a zone
+                fails. Defaults to None.
+            step_index (int): Index of the step being taken, used in diagnostics.
+                Defaults to 0.
+
+        Returns:
+            list[RtStep]: One step per zone, in evaluation order.
+
+        Raises:
+            RtNumericalError: If a zone's solve fails in a way the fsolve backup applies
+                to and the backup does not converge, or fails while finalizing its step.
+                Wraps the solver's `OptimizationError` and attaches the repro context.
+            OptimizationError: If the failing subsystem has no fsolve backup: the
+                solver's own error is re-raised with the repro context attached.
+            Exception: Any other failure raised by the sweep, re-raised unchanged after
+                the repro context is attached.
+
+        Warns:
+            SolverBackupWarning: Whenever a zone fails, whether or not the fsolve
+                backup rescues it.
+        """
         num_zones: int = len(model)
         zones: list[RtZone] = list(model.values())
         ds_list: list[RtForcing] = list(ds)
@@ -997,8 +1048,8 @@ class ReactiveTransportModel(HydrologicalModel):
                 zones,
                 np.asarray(state, dtype=np.float64),
                 ds_list,
-                np.asarray(self.lat_mat, dtype=np.float64),
-                np.asarray(self.vert_mat, dtype=np.float64),
+                self.lat_mat_scaled,  # area-weighted coupling: s_d / s_r per edge
+                self.vert_mat_scaled,  # unity if columns match, s_d / s_r aggregating
                 list(self.surface_zone_ids),
                 dt_days,
                 verbose=verbose,
@@ -1253,9 +1304,12 @@ class ReactiveTransportModel(HydrologicalModel):
             An `RtModelResults` whose `simulation` DataFrame carries, per
             time step, each zone's species concentrations
             (`{species}_{zone}`), the mineral reaction rates of every zone
-            in which reactions run (`{mineral}_rate_{zone}`), and the
-            simulated river concentrations of every network species and
-            declared derived measurement (`{name}_riv`);
+            in which reactions run (`{mineral}_rate_{zone}`) in mol per m²
+            of that zone's area per day — the per-liter rate the zone
+            solver computes, multiplied by the zone's water storage (mm)
+            of the same row under the unit convention 1 mm × 1 m² = 1 L —
+            and the simulated river concentrations of every network species
+            and declared derived measurement (`{name}_riv`);
             `objective_functions` is a DataFrame of metric values per
             measured species, or None when no measured river concentrations
             were provided.
@@ -1475,11 +1529,20 @@ class ReactiveTransportModel(HydrologicalModel):
             # for the other zones the solver returns zero rates, so no
             # `{mineral}_rate_{zone}` columns are emitted for them.
             if self.rt_zones[zone_name].do_reactions:
+                # The solver reports the rate per liter of the zone's
+                # water; the column reports it per unit area of the
+                # zone's own footprint instead. 1 mm of depth over 1 m²
+                # is 1 L, and the row's storage is the exact volume the
+                # rate's concentrations were divided by, so the same-row
+                # product converts exactly.
+                storage: NDArray[np.float64] = hydro_sim_df[f"s_{zone_name}"].to_numpy()
                 for species_id, species_name in enumerate(mineral_names):
                     conc = np.empty(num_steps, dtype=np.float64)
                     for i in range(final_completed):
                         single_step = steps[i][zone_id]
-                        conc[i] = single_step.mineral_rates[species_id]
+                        conc[i] = (
+                            single_step.mineral_rates[species_id] * storage[i]
+                        )
 
                     col_name = f"{species_name}_rate_{zone_name}"
                     data_cols[col_name] = conc
@@ -1528,21 +1591,41 @@ class ReactiveTransportModel(HydrologicalModel):
         # Calculate the objective functions. The measured columns were
         # validated against the network (and declared derived measurements)
         # before the simulation started, so every column has a `{spec}_riv`
-        # series to score against.
+        # series to score against. Each measured target contributes a
+        # concentration row, and — when measured streamflow was provided —
+        # a mass-flux ("load") row scored on concentration times streamflow
+        # on both the measured and simulated sides.
         if meas_river_conc is not None:
-            test_species: list[str] = list(meas_river_conc.columns)  # type: ignore
             obj_df_cols: list[str] = [x[0] for x in objective_functions]
-            obj_df_index: list[str] = test_species
-            data = np.full((len(obj_df_index), len(obj_df_cols)), fill_value=np.nan)
+
+            meas_q: Series | None = (
+                hydro_sim_df[MEAS_STREAMFLOW_COLUMN]
+                if MEAS_STREAMFLOW_COLUMN in hydro_sim_df.columns
+                else None
+            )
+            scored_targets: list[tuple[str, Series, Series]] = []
+            for spec in list(meas_river_conc.columns):
+                scored_targets.append((spec, meas_river_conc[spec], res_df[f"{spec}_riv"]))
+                if meas_q is not None:
+                    scored_targets.append(
+                        (
+                            f"{spec} load",
+                            meas_river_conc[spec] * meas_q,
+                            res_df[f"{spec}_riv"] * q_sim,
+                        )
+                    )
+
+            data = np.full((len(scored_targets), len(obj_df_cols)), fill_value=np.nan)
 
             for j, (_obj_name, obj_func) in enumerate(objective_functions):
-                for i, spec in enumerate(test_species):
-                    sim_col_name: str = f"{spec}_riv"
-                    c_meas: Series = meas_river_conc[spec]
-                    c_sim: Series = res_df[sim_col_name]
+                for i, (_label, c_meas, c_sim) in enumerate(scored_targets):
                     data[i, j] = obj_func(c_meas, c_sim)
 
-            obj_df = DataFrame(columns=obj_df_cols, index=obj_df_index, data=data)
+            obj_df = DataFrame(
+                columns=obj_df_cols,
+                index=[label for label, _, _ in scored_targets],
+                data=data,
+            )
         else:
             obj_df = None
 

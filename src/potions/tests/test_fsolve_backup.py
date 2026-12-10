@@ -26,6 +26,7 @@ import pytest
 from numpy.typing import NDArray
 
 from .. import reactive_transport_model
+from ..common_types import MassCouplingMatrix
 from ..core import (
     HydroForcing,
     HydroStep,
@@ -49,6 +50,17 @@ from ..reactive_transport_model import (
 # the mineral / exchange tail (indices 5-7) is frozen by the fused residual.
 C0: NDArray[np.float64] = np.array([1e-3, 1e-3, 1e-7, 1e-4, 1e-10, 1e-2, 1e-3, 1e-3])
 DT_DAYS: float = 1.0
+
+
+def coupling_matrix(mat: NDArray[np.float64]) -> MassCouplingMatrix:
+    """Wrap a hand-built test matrix as the driver's area-weighted coupling matrix.
+
+    `run_zone_steps` takes mass coupling weights (`s_d / s_r` per edge), not
+    adjacency maps. These driver tests use unity weights, which is what a
+    donor and receiver of equal area would give, so the wrap states that at the
+    type level and changes no expected value.
+    """
+    return MassCouplingMatrix(np.asarray(mat, dtype=np.float64))
 
 
 def forcing(conc_in: NDArray[np.float64], forc_flux: float = 0.0) -> RtForcing:
@@ -199,7 +211,13 @@ def test_run_zone_steps_failure_payload_is_typed(zone: RtZone) -> None:
     d = forcing(np.zeros(len(C0)))
 
     steps, failure = run_zone_steps(
-        [zone], states, [d], np.zeros((1, 1)), np.zeros((1, 1)), [], DT_DAYS
+        [zone],
+        states,
+        [d],
+        coupling_matrix(np.zeros((1, 1))),
+        coupling_matrix(np.zeros((1, 1))),
+        [],
+        DT_DAYS,
     )
 
     assert steps == []
@@ -446,7 +464,13 @@ def test_run_zone_steps_resume_matches_full_run(zone: RtZone) -> None:
     vert_mat: NDArray[np.float64] = np.zeros((2, 2))
 
     full_steps, full_failure = run_zone_steps(
-        [zone, zone], states, [d0, d1], lat_mat, vert_mat, [], DT_DAYS
+        [zone, zone],
+        states,
+        [d0, d1],
+        coupling_matrix(lat_mat),
+        coupling_matrix(vert_mat),
+        [],
+        DT_DAYS,
     )
     assert full_failure is None
     assert len(full_steps) == 2
@@ -477,8 +501,8 @@ def test_run_zone_steps_resume_matches_full_run(zone: RtZone) -> None:
         [zone, zone],
         states,
         [d0, d1],
-        lat_mat,
-        vert_mat,
+        coupling_matrix(lat_mat),
+        coupling_matrix(vert_mat),
         [],
         DT_DAYS,
         start=1,
@@ -510,7 +534,14 @@ def test_run_zone_steps_resume_validation(zone: RtZone) -> None:
 
     # `start` beyond the number of zones.
     steps, failure = run_zone_steps(
-        [zone], states, [d], lat_mat, vert_mat, [], DT_DAYS, start=2
+        [zone],
+        states,
+        [d],
+        coupling_matrix(lat_mat),
+        coupling_matrix(vert_mat),
+        [],
+        DT_DAYS,
+        start=2,
     )
     assert steps == []
     assert failure is not None
@@ -519,7 +550,14 @@ def test_run_zone_steps_resume_validation(zone: RtZone) -> None:
 
     # Resuming (`start > 0`) without the required mass buffers.
     steps, failure = run_zone_steps(
-        [zone], states, [d], lat_mat, vert_mat, [], DT_DAYS, start=1
+        [zone],
+        states,
+        [d],
+        coupling_matrix(lat_mat),
+        coupling_matrix(vert_mat),
+        [],
+        DT_DAYS,
+        start=1,
     )
     assert steps == []
     assert failure is not None
@@ -531,8 +569,8 @@ def test_run_zone_steps_resume_validation(zone: RtZone) -> None:
         [zone],
         states,
         [d],
-        lat_mat,
-        vert_mat,
+        coupling_matrix(lat_mat),
+        coupling_matrix(vert_mat),
         [],
         DT_DAYS,
         start=1,

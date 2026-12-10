@@ -1,9 +1,11 @@
 import numpy as np
 import pytest
-from pandas import Series
+from pandas import DataFrame, Series
 
+from ..common_types import ObjectiveComponent, ObjectiveSpec
 from ..objective_functions import (
     bias,
+    evaluate_components,
     kge,
     log_kge,
     log_nse,
@@ -11,6 +13,7 @@ from ..objective_functions import (
     objective_high_flow,
     objective_low_flow,
     r_squared,
+    resolve_target_series,
     spearman_rho,
 )
 
@@ -156,3 +159,201 @@ def test_high_flow_invalid_percentile_raises() -> None:
         objective_high_flow(nse, 0.0, obs, obs)
     with pytest.raises(ValueError):
         objective_high_flow(nse, 1.5, obs, obs)
+
+
+# ---------------------------------------------------------------------------
+# resolve_target_series: the target grammar
+# ---------------------------------------------------------------------------
+
+
+def flow_pair() -> tuple[Series, Series]:
+    """A measured/simulated streamflow pair whose plain NSE is 0.5."""
+    return (
+        Series([1.0, 2.0, 3.0], dtype="float64"),
+        Series([1.0, 2.0, 4.0], dtype="float64"),
+    )
+
+
+def conc_pair() -> tuple[DataFrame, DataFrame]:
+    """Measured and simulated river DOC whose plain NSE is 0.5."""
+    return (
+        DataFrame({"DOC": [1.0, 2.0, 3.0]}, dtype="float64"),
+        DataFrame({"DOC_riv": [1.0, 2.0, 4.0]}, dtype="float64"),
+    )
+
+
+def test_resolve_target_streamflow_pair() -> None:
+    q_meas, q_sim = flow_pair()
+    meas, sim = resolve_target_series("q", q_meas, q_sim, None, None, "DOC")
+    assert meas is q_meas
+    assert sim is q_sim
+
+
+def test_resolve_target_solute_columns() -> None:
+    q_meas, q_sim = flow_pair()
+    conc_meas, conc_sim = conc_pair()
+    meas, sim = resolve_target_series(
+        "DOC", q_meas, q_sim, conc_meas, conc_sim, "DOC"
+    )
+    assert list(meas) == [1.0, 2.0, 3.0]
+    assert list(sim) == [1.0, 2.0, 4.0]
+
+
+def test_resolve_target_load_is_concentration_times_streamflow() -> None:
+    q_meas, q_sim = flow_pair()
+    conc_meas, conc_sim = conc_pair()
+    meas, sim = resolve_target_series(
+        "DOC_load", q_meas, q_sim, conc_meas, conc_sim, "DOC"
+    )
+    assert list(meas) == [1.0, 4.0, 9.0]
+    assert list(sim) == [1.0, 4.0, 16.0]
+
+
+def test_resolve_target_doc_aliases_follow_target_species() -> None:
+    q_meas, q_sim = flow_pair()
+    conc_meas = DataFrame({"DIC": [1.0, 2.0, 3.0]}, dtype="float64")
+    conc_sim = DataFrame({"DIC_riv": [1.0, 2.0, 4.0]}, dtype="float64")
+    meas, sim = resolve_target_series(
+        "doc", q_meas, q_sim, conc_meas, conc_sim, "DIC"
+    )
+    assert list(meas) == [1.0, 2.0, 3.0]
+    assert list(sim) == [1.0, 2.0, 4.0]
+
+    load_meas, load_sim = resolve_target_series(
+        "doc_load", q_meas, q_sim, conc_meas, conc_sim, "DIC"
+    )
+    assert list(load_meas) == [1.0, 4.0, 9.0]
+    assert list(load_sim) == [1.0, 4.0, 16.0]
+
+
+def test_resolve_target_solute_without_concentration_frames_raises() -> None:
+    q_meas, q_sim = flow_pair()
+    _, conc_sim = conc_pair()
+    with pytest.raises(ValueError, match="concentration frames"):
+        resolve_target_series("DOC", q_meas, q_sim, None, None, "DOC")
+    with pytest.raises(ValueError, match="concentration frames"):
+        resolve_target_series("DOC_load", q_meas, q_sim, None, conc_sim, "DOC")
+
+
+def test_resolve_target_unknown_species_raises() -> None:
+    q_meas, q_sim = flow_pair()
+    conc_meas, conc_sim = conc_pair()
+    with pytest.raises(ValueError, match="not a column"):
+        resolve_target_series("Ca++", q_meas, q_sim, conc_meas, conc_sim, "DOC")
+    with pytest.raises(ValueError, match="not a column"):
+        resolve_target_series(
+            "Ca++_load", q_meas, q_sim, conc_meas, conc_sim, "DOC"
+        )
+
+
+def test_resolve_target_missing_simulated_column_raises() -> None:
+    q_meas, q_sim = flow_pair()
+    conc_meas, _ = conc_pair()
+    conc_sim = DataFrame({"DOC": [1.0, 2.0, 4.0]}, dtype="float64")
+    with pytest.raises(ValueError, match="DOC_riv"):
+        resolve_target_series("DOC", q_meas, q_sim, conc_meas, conc_sim, "DOC")
+
+
+# ---------------------------------------------------------------------------
+# evaluate_components: the weighted composite objective
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_components_perfect_fit_is_zero() -> None:
+    q: Series = Series([1.0, 2.0, 3.0], dtype="float64")
+    conc_meas = DataFrame({"DOC": [1.0, 2.0, 3.0]}, dtype="float64")
+    conc_sim = DataFrame({"DOC_riv": [1.0, 2.0, 3.0]}, dtype="float64")
+    spec = ObjectiveSpec(
+        components=(
+            ObjectiveComponent(metric="nse", target="q"),
+            ObjectiveComponent(metric="nse", target="doc"),
+            ObjectiveComponent(metric="nse", target="doc_load"),
+        )
+    )
+    assert (
+        evaluate_components(spec, q, q, conc_meas, conc_sim) == pytest.approx(0.0)
+    )
+
+
+def test_evaluate_components_weight_scales_one_term() -> None:
+    # The flow_pair's NSE is 0.5, so its (1 - value) penalty is 0.5: the
+    # same term with weight 5.0 counts five times as much.
+    q_meas, q_sim = flow_pair()
+    unweighted = ObjectiveSpec(components=(ObjectiveComponent(metric="nse", target="q"),))
+    weighted = ObjectiveSpec(
+        components=(ObjectiveComponent(metric="nse", target="q", weight=5.0),)
+    )
+    assert evaluate_components(unweighted, q_meas, q_sim) == pytest.approx(0.5)
+    assert evaluate_components(weighted, q_meas, q_sim) == pytest.approx(2.5)
+
+
+def test_evaluate_components_sums_terms_from_each_target() -> None:
+    q_meas, q_sim = flow_pair()
+    conc_meas, conc_sim = conc_pair()
+    # DOC's NSE is also 0.5 here, so 5 * 0.5 + 1 * 0.5 is the composite.
+    spec = ObjectiveSpec(
+        components=(
+            ObjectiveComponent(metric="nse", target="q", weight=5.0),
+            ObjectiveComponent(metric="nse", target="DOC"),
+        )
+    )
+    assert (
+        evaluate_components(spec, q_meas, q_sim, conc_meas, conc_sim)
+        == pytest.approx(3.0)
+    )
+
+
+def test_evaluate_components_load_term_scores_mass_flux() -> None:
+    q_meas, q_sim = flow_pair()
+    # A concentration series that matches exactly, scaled so its load does
+    # not: the concentration term is perfect, the load term is not.
+    conc_meas = DataFrame({"DOC": [1.0, 2.0, 3.0]}, dtype="float64")
+    conc_sim = DataFrame({"DOC_riv": [1.0, 2.0, 3.0]}, dtype="float64")
+    concentration_only = ObjectiveSpec(
+        components=(ObjectiveComponent(metric="nse", target="DOC"),)
+    )
+    load_only = ObjectiveSpec(
+        components=(ObjectiveComponent(metric="nse", target="DOC_load"),)
+    )
+    assert (
+        evaluate_components(
+            concentration_only, q_meas, q_sim, conc_meas, conc_sim
+        )
+        == pytest.approx(0.0)
+    )
+    # The simulated load is [1, 4, 12] against the measured [1, 4, 9]: the
+    # squared error is 9, the measured variance is 294/9, so NSE is
+    # 1 - 27/98 and the penalty is 27/98.
+    assert (
+        evaluate_components(load_only, q_meas, q_sim, conc_meas, conc_sim)
+        == pytest.approx(27.0 / 98.0)
+    )
+
+
+def test_evaluate_components_zero_weight_ignores_a_term() -> None:
+    q_meas, q_sim = flow_pair()
+    spec = ObjectiveSpec(
+        components=(
+            ObjectiveComponent(metric="nse", target="q", weight=0.0),
+            ObjectiveComponent(metric="nse", target="q", weight=1.0),
+        )
+    )
+    ignored = ObjectiveSpec(
+        components=(ObjectiveComponent(metric="nse", target="q", weight=0.0),)
+    )
+    assert evaluate_components(ignored, q_meas, q_sim) == pytest.approx(0.0)
+    assert evaluate_components(spec, q_meas, q_sim) == pytest.approx(0.5)
+
+
+def test_negative_objective_component_weight_raises() -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        ObjectiveComponent(metric="nse", target="q", weight=-1.0)
+
+
+def test_evaluate_components_solute_term_without_frames_raises() -> None:
+    q_meas, q_sim = flow_pair()
+    spec = ObjectiveSpec(
+        components=(ObjectiveComponent(metric="nse", target="DOC_load"),)
+    )
+    with pytest.raises(ValueError, match="concentration frames"):
+        evaluate_components(spec, q_meas, q_sim)
