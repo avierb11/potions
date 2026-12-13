@@ -1,11 +1,9 @@
 use numpy::{
     array,
     ndarray::{s, Array1, Array2},
-    PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, ToPyArray,
+    PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, ToPyArray,
 };
-use polars::prelude::Float64Type;
 use pyo3::{exceptions::PyValueError, prelude::*};
-use pyo3_polars::{PyDataFrame, PySeries};
 
 use crate::{
     common_types::RtForcing,
@@ -119,26 +117,22 @@ pub(crate) fn smoothed_rel_deriv(c: f64) -> f64 {
 #[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct MonodParameters {
-    #[pyo3(get)]
-    pub monod_mat: PyDataFrame,
-    #[pyo3(get)]
-    pub inhib_mat: PyDataFrame,
-    pub monod_np: Array2<f64>,
-    pub inhib_np: Array2<f64>,
+    monod_mat: Array2<f64>,
+    inhib_mat: Array2<f64>,
 }
 
 impl MonodParameters {
     pub fn monod_np(&self) -> &Array2<f64> {
-        &self.monod_np
+        &self.monod_mat
     }
 
     pub fn inhib_np(&self) -> &Array2<f64> {
-        &self.inhib_np
+        &self.inhib_mat
     }
 
     pub fn rate_rust(&self, chms: &Array1<molar>) -> Array1<molar_per_time> {
-        let n_minerals: usize = self.monod_np.shape()[0];
-        let n_species: usize = self.monod_np.shape()[1];
+        let n_minerals: usize = self.monod_mat.shape()[0];
+        let n_species: usize = self.monod_mat.shape()[1];
         let mut monod: Array1<molar_per_time> = Array1::zeros(n_minerals);
         let mut inhib: Array1<molar_per_time> = Array1::zeros(n_minerals);
 
@@ -148,7 +142,7 @@ impl MonodParameters {
         for i in 0..n_minerals {
             let mut prod = 1.0;
             for j in 0..n_species {
-                let monod_ij = self.monod_np[(i, j)];
+                let monod_ij = self.monod_mat[(i, j)];
                 if monod_ij.is_finite() {
                     let k = MolarConcentration::new::<mole_per_liter>(monod_ij);
                     let c = MolarConcentration::new::<mole_per_liter>(chms[j]);
@@ -161,7 +155,7 @@ impl MonodParameters {
         for i in 0..n_minerals {
             let mut prod = 1.0;
             for j in 0..n_species {
-                let inhib_ij = self.inhib_np[(i, j)];
+                let inhib_ij = self.inhib_mat[(i, j)];
                 if inhib_ij.is_finite() {
                     let ki = MolarConcentration::new::<mole_per_liter>(inhib_ij);
                     let c = MolarConcentration::new::<mole_per_liter>(chms[j]);
@@ -177,33 +171,40 @@ impl MonodParameters {
 
 #[pymethods]
 impl MonodParameters {
+    /// Build the Monod parameters.
+    ///
+    /// Args:
+    ///     monod_mat: Monod half-saturation matrix, one row per mineral and
+    ///         one column per species.
+    ///     inhib_mat: Inhibition matrix, same orientation as `monod_mat`.
     #[new]
-    pub fn new(monod_mat: PyDataFrame, inhib_mat: PyDataFrame) -> PyResult<Self> {
-        let monod_arr_pre = monod_mat.0.to_ndarray::<Float64Type>(Default::default());
-        let inhib_arr_pre = inhib_mat.0.to_ndarray::<Float64Type>(Default::default());
-
-        let monod_arr: Array2<f64> = match monod_arr_pre {
-            Ok(v) => v,
-            Err(_) => return Err(PyValueError::new_err("Failed to get Monod matrix")),
-        };
-
-        let inhib_arr: Array2<f64> = match inhib_arr_pre {
-            Ok(v) => v,
-            Err(_) => return Err(PyValueError::new_err("Failed to get inhibition matrix")),
-        };
-
+    pub fn new(
+        monod_mat: PyReadonlyArray2<f64>,
+        inhib_mat: PyReadonlyArray2<f64>,
+    ) -> PyResult<Self> {
         Ok(Self {
-            monod_mat,
-            inhib_mat,
-            monod_np: monod_arr,
-            inhib_np: inhib_arr,
+            monod_mat: monod_mat.to_owned_array(),
+            inhib_mat: inhib_mat.to_owned_array(),
         })
+    }
+
+    /// Monod half-saturation matrix (one row per mineral, one column per
+    /// species).
+    #[getter]
+    pub fn monod_mat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.monod_mat.to_pyarray(py)
+    }
+
+    /// Inhibition matrix (one row per mineral, one column per species).
+    #[getter]
+    pub fn inhib_mat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.inhib_mat.to_pyarray(py)
     }
 
     /// Compact summary reporting the shape of the Monod (and inhibition)
     /// matrices: one row per mineral, one column per species.
     pub fn __repr__(&self) -> String {
-        let shape = self.monod_np.shape();
+        let shape = self.monod_mat.shape();
         format!(
             "MonodParameters(num_minerals={},num_species={})",
             shape[0], shape[1]
@@ -224,15 +225,9 @@ impl MonodParameters {
 #[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct TstParameters {
-    #[pyo3(get)]
-    pub stoich: PyDataFrame,
-    #[pyo3(get)]
-    pub dep: PyDataFrame,
-    #[pyo3(get)]
-    pub min_eq_const: PySeries,
-    stoich_np: Array2<f64>,
-    dep_np: Array2<f64>,
-    min_eq_const_np: Array1<f64>,
+    stoich: Array2<f64>,
+    dep: Array2<f64>,
+    min_eq_const: Array1<f64>,
 }
 
 impl TstParameters {
@@ -262,7 +257,7 @@ impl TstParameters {
         // contribution instead of NaN, without the derivative kink a hard
         // clamp would create at the zero-concentration plane.
         let log_conc: Array1<f64> = chms.map(|x| smoothed_conc(*x).log10());
-        let e: Array1<f64> = Self::matvec(&self.stoich_np, &log_conc);
+        let e: Array1<f64> = Self::matvec(&self.stoich, &log_conc);
         let q: Array1<f64> = e.map(|x| (10_f64).powf(*x)); // Convert back to linear scale
         (q, e)
     }
@@ -275,7 +270,7 @@ impl TstParameters {
         // Concentrations go through [`smoothed_conc`] first (see
         // `calculate_solubility_product`).
         let log_conc: Array1<f64> = chms.map(|x| smoothed_conc(*x).log10());
-        let e: Array1<f64> = Self::matvec(&self.dep_np, &log_conc);
+        let e: Array1<f64> = Self::matvec(&self.dep, &log_conc);
         let q: Array1<f64> = e.map(|x| (10_f64).powf(*x)); // Convert back to linear scale
         (q, e)
     }
@@ -289,76 +284,77 @@ impl TstParameters {
         // reaction quotient — kept raw f64 (uom has no log/powf).
         let d = e_dep.map(|x| (10_f64).powf(*x));
         let q = e_q.map(|x| (10_f64).powf(*x));
-        d * (1.0 - q / &self.min_eq_const_np)
+        d * (1.0 - q / &self.min_eq_const)
     }
 
     pub fn rate_rust(&self, chms: &Array1<f64>) -> Array1<f64> {
         let (solubility_product, _) = self.calculate_solubility_product(chms);
         let (dependence, _) = self.calculate_dependence_term(chms);
 
-        let tst_rates: Array1<f64> =
-            dependence * (1.0 - solubility_product / &self.min_eq_const_np);
+        let tst_rates: Array1<f64> = dependence * (1.0 - solubility_product / &self.min_eq_const);
 
         tst_rates
     }
 
     pub fn stoich_np(&self) -> &Array2<f64> {
-        &self.stoich_np
+        &self.stoich
     }
 
     pub fn dep_np(&self) -> &Array2<f64> {
-        &self.dep_np
+        &self.dep
     }
 
     pub fn eq_const_np(&self) -> &Array1<f64> {
-        &self.min_eq_const_np
+        &self.min_eq_const
     }
 }
 
 #[pymethods]
 impl TstParameters {
+    /// Build the transition-state-theory parameters.
+    ///
+    /// Args:
+    ///     stoich: Stoichiometry matrix of the TST reactions, one row per
+    ///         mineral and one column per species.
+    ///     dep: Dependence (forward-rate) matrix, same orientation as
+    ///         `stoich`.
+    ///     min_eq_const: Mineral equilibrium constants, one per mineral row.
     #[new]
-    pub fn new(stoich: PyDataFrame, dep: PyDataFrame, min_eq_const: PySeries) -> PyResult<Self> {
-        let stoich_arr: Array2<f64> = match stoich.0.to_ndarray::<Float64Type>(Default::default()) {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(PyValueError::new_err(
-                    "Failed to get mineral stoichiometry array",
-                ))
-            }
-        };
-        let dep_arr: Array2<f64> = match dep.0.to_ndarray::<Float64Type>(Default::default()) {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(PyValueError::new_err(
-                    "Failed to get mineral stoichiometry array",
-                ))
-            }
-        };
-
-        let eq_const_arr: Array1<f64> = match min_eq_const.0.f64() {
-            Ok(v) => v.to_ndarray().unwrap().iter().cloned().collect(),
-            Err(_) => {
-                return Err(PyValueError::new_err(
-                    "Failed to get mineral equilibrium constants",
-                ))
-            }
-        };
-
+    pub fn new(
+        stoich: PyReadonlyArray2<f64>,
+        dep: PyReadonlyArray2<f64>,
+        min_eq_const: PyReadonlyArray1<f64>,
+    ) -> PyResult<Self> {
         Ok(Self {
-            stoich,
-            dep,
-            min_eq_const,
-            stoich_np: stoich_arr,
-            dep_np: dep_arr,
-            min_eq_const_np: eq_const_arr,
+            stoich: stoich.to_owned_array(),
+            dep: dep.to_owned_array(),
+            min_eq_const: min_eq_const.to_owned_array(),
         })
+    }
+
+    /// Stoichiometry matrix (one row per TST mineral, one column per species).
+    #[getter]
+    pub fn stoich<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.stoich.to_pyarray(py)
+    }
+
+    /// Dependence (forward-rate) matrix (one row per TST mineral, one column
+    /// per species).
+    #[getter]
+    pub fn dep<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.dep.to_pyarray(py)
+    }
+
+    /// Mineral equilibrium constants (one per mineral row).
+    #[getter]
+    pub fn min_eq_const<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.min_eq_const.to_pyarray(py)
     }
 
     /// Compact summary reporting the shape of the stoichiometry (and
     /// dependence) matrices: one row per TST mineral, one column per species.
     pub fn __repr__(&self) -> String {
-        let shape = self.stoich_np.shape();
+        let shape = self.stoich.shape();
         format!(
             "TstParameters(num_minerals={},num_species={})",
             shape[0], shape[1]
@@ -379,15 +375,11 @@ impl TstParameters {
 #[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct EquilibriumParameters {
-    #[pyo3(get)]
-    stoich: PyDataFrame,
-    #[pyo3(get)]
-    log_eq_consts: PySeries,
-    #[pyo3(get)]
-    total: PyDataFrame,
+    stoich: Array2<f64>,
+    log_eq_consts: Array1<f64>,
+    total: Array2<f64>,
     total_mat: Array2<f64>,
     stoich_null_space: Array2<f64>,
-    log10_k_w: Array1<f64>,
     x_particular: Array1<f64>,
     /// Row of `total_mat` that holds the charge balance, or `None` when
     /// charge balance is disabled (the H+ row is then a total-H balance).
@@ -634,79 +626,81 @@ impl EquilibriumParameters {
     ///     log_eq_consts: The log10 equilibrium constants of those reactions.
     ///     total: The conservation matrix: one row per conserved quantity and
     ///         one column per species.
-    ///     charge_balance: Whether the H+ row of `total` is the charge
-    ///         balance `Σ zᵢ cᵢ = 0` (the default) or an ordinary total-H
-    ///         mass balance. When enabled, the H+ row's total is forced to
-    ///         zero before the speciation solve.
+    ///     charge_row: The row of `total` holding the charge balance
+    ///         `Σ zᵢ cᵢ = 0`. `None` (the default) means charge balance is
+    ///         disabled and the H+ row is an ordinary total-H mass balance.
+    ///         When set, that row's total is forced to zero before the
+    ///         speciation solve.
+    ///
+    /// Raises:
+    ///     ValueError: If `charge_row` is out of range for `total`.
     #[new]
-    #[pyo3(signature = (stoich, log_eq_consts, total, charge_balance=true))]
+    #[pyo3(signature = (stoich, log_eq_consts, total, charge_row=None))]
     pub fn new(
-        stoich: PyDataFrame,
-        log_eq_consts: PySeries,
-        total: PyDataFrame,
-        charge_balance: bool,
+        stoich: PyReadonlyArray2<f64>,
+        log_eq_consts: PyReadonlyArray1<f64>,
+        total: PyReadonlyArray2<f64>,
+        charge_row: Option<usize>,
     ) -> PyResult<Self> {
-        let stoich_mat: Array2<f64> = stoich
-            .0
-            .to_ndarray::<Float64Type>(polars::prelude::IndexOrder::C)
-            .expect("Failed to get stoichiometry matrix from dataframe");
+        let stoich_mat: Array2<f64> = stoich.to_owned_array();
+        let total_mat: Array2<f64> = total.to_owned_array();
+        let eq_const_arr: Array1<f64> = log_eq_consts.to_owned_array();
 
-        let total_mat: Array2<f64> = total
-            .0
-            .to_ndarray::<Float64Type>(polars::prelude::IndexOrder::C)
-            .expect("Failed to get stoichiometry matrix from dataframe");
-
-        // The H+ column index equals the H+ row index by construction: both
-        // `total_species()` (the row order) and `species_names()` (the column
-        // order) start with the primary species in the same order.
-        let charge_row: Option<usize> = match charge_balance {
-            true => total
-                .0
-                .get_column_names()
-                .into_iter()
-                .position(|name| name.as_str() == "H+"),
-            false => None,
-        };
-
-        let eq_const_arr: Array1<f64> = match log_eq_consts.0.f64() {
-            Ok(v) => v.to_ndarray().unwrap().iter().cloned().collect(),
-            Err(_) => {
-                return Err(PyValueError::new_err(
-                    "Failed to get mineral equilibrium constants",
-                ))
+        if let Some(row) = charge_row {
+            if row >= total_mat.shape()[0] {
+                return Err(PyValueError::new_err(format!(
+                    "charge_row {row} is out of range: total has {} rows",
+                    total_mat.shape()[0]
+                )));
             }
-        };
+        }
 
-        let stoich_null_space: Array2<f64> = null_space_scipy(&stoich_mat.clone())?;
-        let eq_const_arr: Array1<f64> = match log_eq_consts.0.f64() {
-            Ok(v) => v.to_ndarray().unwrap().iter().cloned().collect(),
-            Err(_) => {
-                return Err(PyValueError::new_err(
-                    "Failed to get mineral equilibrium constants",
-                ))
-            }
-        };
-
-        let stoich_pinv: Array2<f64> = pinv_scipy(&stoich_mat.clone())?;
+        let stoich_null_space: Array2<f64> = null_space_scipy(&stoich_mat)?;
+        let stoich_pinv: Array2<f64> = pinv_scipy(&stoich_mat)?;
         let x_particular: Array1<f64> = stoich_pinv.dot(&eq_const_arr);
 
         Ok(Self {
-            log10_k_w: eq_const_arr,
-            stoich: stoich,
-            log_eq_consts: log_eq_consts,
-            stoich_null_space: stoich_null_space,
-            total: total,
-            total_mat: total_mat,
-            x_particular: x_particular,
-            charge_row: charge_row,
+            stoich: stoich_mat,
+            log_eq_consts: eq_const_arr,
+            stoich_null_space,
+            total: total_mat.clone(),
+            total_mat,
+            x_particular,
+            charge_row,
         })
     }
 
-    /// Whether the H+ conservation row is the charge balance (`true`, the
-    /// default) or a total-H mass balance (`false`).
+    /// Whether the H+ conservation row is the charge balance (`true`) or a
+    /// total-H mass balance (`false`, the default when `charge_row` is unset).
     #[getter]
     pub fn charge_balance(&self) -> bool {
         self.charge_row.is_some()
+    }
+
+    /// The row of `total` holding the charge balance, or `None` when charge
+    /// balance is disabled.
+    #[getter]
+    pub fn charge_row(&self) -> Option<usize> {
+        self.charge_row
+    }
+
+    /// Secondary/exchange reaction stoichiometry matrix.
+    #[getter]
+    pub fn stoich<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.stoich.to_pyarray(py)
+    }
+
+    /// Log10 equilibrium constants of the secondary/exchange reactions.
+    #[getter]
+    pub fn log_eq_consts<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.log_eq_consts.to_pyarray(py)
+    }
+
+    /// Conservation matrix: one row per conserved quantity and one column per
+    /// species.
+    #[getter]
+    pub fn total<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.total.to_pyarray(py)
     }
 
     /// Compact summary reporting the speciation system dimensions: the number
@@ -849,11 +843,6 @@ impl EquilibriumParameters {
         Ok(x.to_pyarray(py))
     }
 
-    pub fn total_mat_shape(&self) -> () {
-        let shape = self.total_mat.shape();
-        println!("{:?}", shape);
-    }
-
     pub fn get_total_mat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         self.total_mat.to_pyarray(py)
     }
@@ -864,21 +853,6 @@ impl EquilibriumParameters {
 
     pub fn get_x_particular<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
         self.x_particular.to_pyarray(py)
-    }
-
-    pub fn stoich_null_space_shape(&self) -> () {
-        let shape = self.stoich_null_space.shape();
-        println!("{:?}", shape);
-    }
-
-    pub fn log10_k_w_shape(&self) -> () {
-        let shape = self.log10_k_w.shape();
-        println!("{:?}", shape);
-    }
-
-    pub fn x_particular_shape(&self) -> () {
-        let shape = self.x_particular.shape();
-        println!("{:?}", shape);
     }
 }
 

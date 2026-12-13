@@ -5,7 +5,6 @@ use numpy::{
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, ToPyArray,
 };
 use pyo3::prelude::*;
-use pyo3_polars::PySeries;
 
 use crate::{celsius, mm_water, molar};
 
@@ -30,11 +29,21 @@ impl LapseRateParameters {
         })
     }
 
-    pub fn scale_temperature(&self, gauge_elevation: f64, temp_series: PySeries) -> PySeries {
+    pub fn scale_temperature<'py>(
+        &self,
+        py: Python<'py>,
+        gauge_elevation: f64,
+        temp_series: PyReadonlyArray1<f64>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         unimplemented!()
     }
 
-    pub fn scale_precipitation(&self, gauge_elevation: f64, precip_series: PySeries) -> PySeries {
+    pub fn scale_precipitation<'py>(
+        &self,
+        py: Python<'py>,
+        gauge_elevation: f64,
+        precip_series: PyReadonlyArray1<f64>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         unimplemented!()
     }
 

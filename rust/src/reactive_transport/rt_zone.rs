@@ -2,11 +2,7 @@ use numpy::{
     ndarray::{s, Array1, Array2},
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, ToPyArray,
 };
-use polars::prelude::Float64Type;
-use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
-    prelude::*,
-};
+use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
     common_types::{MiscData, RtForcing, RtStep, ZERO_CONC},
@@ -743,21 +739,9 @@ impl RtZone {
         do_speciation: bool,
         name: String,
     ) -> PyResult<Self> {
-        let monod: MonodParameters = match network.monod_params() {
-            Ok(v) => v,
-            Err(e) => {
-                let msg = format!("Failed to create monod parameters: {}", e.to_string());
-                return Err(PyValueError::new_err(msg));
-            }
-        };
-        let tst: TstParameters = match network.tst_params() {
-            Ok(v) => v,
-            Err(e) => {
-                let msg = format!("Failed to create Tst parameters: {}", e.to_string());
-                return Err(PyValueError::new_err(msg));
-            }
-        };
-        let eq: EquilibriumParameters = match network.equilibrium_parameters() {
+        let monod: MonodParameters = network.monod_params(py);
+        let tst: TstParameters = network.tst_params(py);
+        let eq: EquilibriumParameters = match network.equilibrium_parameters(py) {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("Failed to create equilibrium parameters: {}", e.to_string());
@@ -769,11 +753,7 @@ impl RtZone {
             None => None,
         };
 
-        let stoich = network
-            .mineral_stoichiometry()?
-            .0
-            .to_ndarray::<Float64Type>(polars::prelude::IndexOrder::C)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let stoich = network.mineral_stoichiometry_rust();
         let mobility = network.transport_mask(py);
         let min_molar_mass = network.mineral_molar_masses(py);
 

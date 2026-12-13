@@ -117,21 +117,27 @@ def minimal_calcite_network() -> CoreReactionNetwork:
     )
 
 
-def stoich_matrix(tst: CoreTstParameters, order: list[str]) -> np.ndarray:
+def stoich_matrix(
+    network: CoreReactionNetwork, order: list[str]
+) -> np.ndarray:
     """The stoichiometry matrix restricted to (and ordered by) ``order``."""
-    return tst.stoich.select(order).to_numpy()
+    species_order: list[str] = network.species_order
+    columns: list[int] = [species_order.index(name) for name in order]
+    return network.tst_params.stoich[:, columns]
 
 
-def dep_matrix(tst: CoreTstParameters, order: list[str]) -> np.ndarray:
+def dep_matrix(network: CoreReactionNetwork, order: list[str]) -> np.ndarray:
     """The dependence matrix restricted to (and ordered by) ``order``."""
-    return tst.dep.select(order).to_numpy()
+    species_order: list[str] = network.species_order
+    columns: list[int] = [species_order.index(name) for name in order]
+    return network.tst_params.dep[:, columns]
 
 
 def test_rust_stoich_matrix_is_database_exponents() -> None:
     """Q exponents: the database stoichiometric coefficients of the aqueous
     species, with the mineral's own column zero (unit activity)."""
     network: CoreReactionNetwork = minimal_calcite_network()
-    stoich: np.ndarray = stoich_matrix(network.tst_params, MINIMAL_ORDER)
+    stoich: np.ndarray = stoich_matrix(network, MINIMAL_ORDER)
 
     assert stoich.shape == (1, len(MINIMAL_ORDER))
     calcite_row = stoich[0]
@@ -146,7 +152,7 @@ def test_rust_dep_matrix_is_reaction_dependence() -> None:
     """Dependence matrix: the reaction's dependence exponents; calcite lists
     none, so every exponent is zero (forward-rate factor of 1)."""
     network: CoreReactionNetwork = minimal_calcite_network()
-    dep: np.ndarray = dep_matrix(network.tst_params, MINIMAL_ORDER)
+    dep: np.ndarray = dep_matrix(network, MINIMAL_ORDER)
 
     assert dep.tolist() == [[0.0] * len(MINIMAL_ORDER)]
 
@@ -155,7 +161,7 @@ def test_rust_min_eq_const_is_linear_scale() -> None:
     """``min_eq_const`` holds the linear Ksp (``10 ** log10_K``), not the
     raw database log10 value."""
     network: CoreReactionNetwork = minimal_calcite_network()
-    k: np.ndarray = network.tst_params.min_eq_const.to_numpy()
+    k: np.ndarray = network.tst_params.min_eq_const
 
     assert k.tolist() == pytest.approx([KSP_CALCITE])
 
@@ -226,9 +232,9 @@ def test_rust_non_tst_mineral_is_zero_row() -> None:
         "Calcite(s)",
     ]
     tst: CoreTstParameters = network.tst_params
-    stoich: np.ndarray = stoich_matrix(tst, order)
-    dep: np.ndarray = dep_matrix(tst, order)
-    k: np.ndarray = tst.min_eq_const.to_numpy()
+    stoich: np.ndarray = stoich_matrix(network, order)
+    dep: np.ndarray = dep_matrix(network, order)
+    k: np.ndarray = tst.min_eq_const
 
     assert stoich.shape == (2, len(order))
 
@@ -262,9 +268,9 @@ def test_rust_full_soc_calcite_network() -> None:
     assert list(network.species_order) == SOC_CALCITE_ORDER
 
     tst: CoreTstParameters = network.tst_params
-    stoich: np.ndarray = stoich_matrix(tst, SOC_CALCITE_ORDER)
-    dep: np.ndarray = dep_matrix(tst, SOC_CALCITE_ORDER)
-    k: np.ndarray = tst.min_eq_const.to_numpy()
+    stoich: np.ndarray = stoich_matrix(network, SOC_CALCITE_ORDER)
+    dep: np.ndarray = dep_matrix(network, SOC_CALCITE_ORDER)
+    k: np.ndarray = tst.min_eq_const
 
     assert stoich[0].tolist() == [0.0] * len(SOC_CALCITE_ORDER)
     assert stoich[1].tolist() == [0.0] * len(SOC_CALCITE_ORDER)
@@ -357,9 +363,9 @@ def test_east_river_pyrite_simple_tst_row() -> None:
     ``10 ** 300``."""
     network: CoreReactionNetwork = get_east_river_carbon_network()
     tst: CoreTstParameters = network.tst_params
-    stoich: np.ndarray = stoich_matrix(tst, EAST_RIVER_ORDER)
-    dep: np.ndarray = dep_matrix(tst, EAST_RIVER_ORDER)
-    k: np.ndarray = tst.min_eq_const.to_numpy()
+    stoich: np.ndarray = stoich_matrix(network, EAST_RIVER_ORDER)
+    dep: np.ndarray = dep_matrix(network, EAST_RIVER_ORDER)
+    k: np.ndarray = tst.min_eq_const
 
     # Rows follow the mineral order: SOC(s), SOC-lz(s), Calcite(s),
     # Pyrite_Simple(s).

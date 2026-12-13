@@ -1049,7 +1049,8 @@ mod tests {
         // its speciation parameters: the H+ row is then a total-H balance.
         let rebuilt = parsed.build_to_network().expect("file to network");
         assert!(!rebuilt.charge_balance);
-        let equilibrium = rebuilt.equilibrium_parameters().expect("parameters");
+        let equilibrium =
+            pyo3::Python::with_gil(|py| rebuilt.equilibrium_parameters(py)).expect("parameters");
         assert!(!equilibrium.charge_balance());
     }
 

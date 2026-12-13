@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from typing import Optional
-import polars as pl
 import numpy as np
 
 from .common_types import MassCouplingMatrix
@@ -158,37 +157,39 @@ class SurfaceZone(HydrologicZone):
 
 # Kinetic Structures
 class MonodParameters:
-    monod_mat: pl.DataFrame
-    inhib_mat: pl.DataFrame
+    monod_mat: np.ndarray
+    inhib_mat: np.ndarray
 
-    def __init__(self, monod_mat: pl.DataFrame, inhib_mat: pl.DataFrame) -> None: ...
+    def __init__(self, monod_mat: np.ndarray, inhib_mat: np.ndarray) -> None: ...
     def rate(self, chms: np.ndarray) -> np.ndarray: ...
 
 class TstParameters:
-    stoich: pl.DataFrame
-    dep: pl.DataFrame
-    min_eq_const: pl.Series
+    stoich: np.ndarray
+    dep: np.ndarray
+    min_eq_const: np.ndarray
 
     def __init__(
-        self, stoich: pl.DataFrame, dep: pl.DataFrame, min_eq_const: pl.Series
+        self, stoich: np.ndarray, dep: np.ndarray, min_eq_const: np.ndarray
     ) -> None: ...
     def rate(self, chms: np.ndarray) -> np.ndarray: ...
 
 @dataclass
 class EquilibriumParameters:
-    stoich: pl.DataFrame
-    log_eq_consts: pl.Series
-    total: pl.DataFrame
+    stoich: np.ndarray
+    log_eq_consts: np.ndarray
+    total: np.ndarray
 
     def __init__(
         self,
-        stoich: pl.DataFrame,
-        log_eq_consts: pl.Series,
-        total: pl.DataFrame,
-        charge_balance: bool = True,
+        stoich: np.ndarray,
+        log_eq_consts: np.ndarray,
+        total: np.ndarray,
+        charge_row: Optional[int] = None,
     ): ...
     @property
     def charge_balance(self) -> bool: ...
+    @property
+    def charge_row(self) -> Optional[int]: ...
     def solve_equilibrium(
         self, chms: np.ndarray, verbose: bool = False
     ) -> np.ndarray: ...
@@ -204,13 +205,9 @@ class EquilibriumParameters:
     def speciation_x_free_solve(
         self, chms: np.ndarray, initial_x: np.ndarray, verbose: bool = False
     ) -> np.ndarray: ...
-    def total_mat_shape(self) -> None: ...
     def get_total_mat(self) -> np.ndarray: ...
     def get_stoich_null_space(self) -> np.ndarray: ...
     def get_x_particular(self) -> np.ndarray: ...
-    def stoich_null_space_shape(self) -> None: ...
-    def log10_k_w_shape(self) -> None: ...
-    def x_particular_shape(self) -> None: ...
 
 @dataclass
 class MineralAuxParams:
@@ -413,7 +410,6 @@ class ReactionNetwork:
     secondary: list[SecondarySpecies]
     mineral_kinetics: MineralKineticData
     exchange_species: list[ExchangeReaction]
-    species: pl.DataFrame
 
     def __init__(
         self,
@@ -431,11 +427,9 @@ class ReactionNetwork:
     @property
     def has_exchange(self) -> bool: ...
     @property
-    def charges(self) -> pl.Series: ...
+    def charges(self) -> np.ndarray: ...
     @property
-    def equilibrium_species(self) -> pl.DataFrame: ...
-    @property
-    def kinetic_species(self) -> pl.DataFrame: ...
+    def equilibrium_species(self) -> list[str]: ...
     @property
     def equilibrium_parameters(self) -> EquilibriumParameters: ...
     @property
@@ -447,7 +441,7 @@ class ReactionNetwork:
     @property
     def mineral_species_names(self) -> list[str]: ...
     @property
-    def mineral_stoichiometry(self) -> pl.DataFrame: ...
+    def mineral_stoichiometry(self) -> np.ndarray: ...
     @property
     def transport_mask(self) -> np.ndarray: ...
     @property

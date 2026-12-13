@@ -96,7 +96,7 @@ def _eq_row(
     parameters: pt.EquilibriumParameters, row: int
 ) -> NDArray[np.float64]:
     """One row of the conservation matrix as a NumPy vector."""
-    matrix: NDArray[np.float64] = parameters.total.to_numpy()
+    matrix: NDArray[np.float64] = parameters.total
     row_vector: NDArray[np.float64] = matrix[row]
     return row_vector
 
@@ -155,7 +155,7 @@ def test_on_mode_h_row_is_the_charge_balance(
     h_row = network_on.species_names.index("H+")
     assert np.allclose(
         _eq_row(parameters, h_row),
-        network_on.charges.to_numpy(),
+        network_on.charges,
     )
 
 
@@ -193,7 +193,7 @@ def test_on_mode_solution_is_electroneutral(
     parameters = network_on.equilibrium_parameters
     state = _state(network_on.species_names)
     solution = np.asarray(parameters.solve_equilibrium(state))
-    charge = network_on.charges.to_numpy() @ solution
+    charge = network_on.charges @ solution
     assert abs(charge) < 1.0e-5
 
 
@@ -217,7 +217,7 @@ def test_off_mode_solution_may_carry_net_charge(
     """Disabling the switch really lets the charge drift (it is not
     merely a renamed row)."""
     state = _state(network_off.species_names)
-    charges = network_off.charges.to_numpy()
+    charges = network_off.charges
 
     on_charge = charges @ np.asarray(
         network_on.equilibrium_parameters.solve_equilibrium(state)
@@ -307,7 +307,7 @@ def test_rt_zone_speciation_differs_between_modes(
     step_on = np.asarray(zone_on.step(state, forcing, 1.0).state)
     step_off = np.asarray(zone_off.step(state, forcing, 1.0).state)
 
-    charges = network_on.charges.to_numpy()
+    charges = network_on.charges
     charge_on = charges @ step_on
     charge_off = charges @ step_off
 
