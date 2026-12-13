@@ -377,7 +377,6 @@ impl TstParameters {
 pub struct EquilibriumParameters {
     stoich: Array2<f64>,
     log_eq_consts: Array1<f64>,
-    total: Array2<f64>,
     total_mat: Array2<f64>,
     stoich_null_space: Array2<f64>,
     x_particular: Array1<f64>,
@@ -663,7 +662,6 @@ impl EquilibriumParameters {
             stoich: stoich_mat,
             log_eq_consts: eq_const_arr,
             stoich_null_space,
-            total: total_mat.clone(),
             total_mat,
             x_particular,
             charge_row,
@@ -700,7 +698,7 @@ impl EquilibriumParameters {
     /// species.
     #[getter]
     pub fn total<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        self.total.to_pyarray(py)
+        self.total_mat.to_pyarray(py)
     }
 
     /// Compact summary reporting the speciation system dimensions: the number
