@@ -3441,6 +3441,81 @@ class TestFigureDocks:
             window.close()
             pump()
 
+    def test_same_title_rebuild_updates_docks_in_place(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        A rebuild whose titles are unchanged swaps the figure data
+        in place, keeping docks, canvases, and the raised page.
+
+        The finish-time refresh rebuilds every figure on the UI
+        thread; tearing down and recreating the docks for an
+        unchanged figure set is the stall that makes the OS call
+        the app dead.  Same titles keep the docks and the canvases
+        (only the carried figure is replaced), and the raised page
+        does not move.
+        """
+        window, view_menu = docks_window()
+        try:
+            panel = gui_figure_panel.FigurePanel(window, view_menu)
+            panel.set_figures([figure("A"), figure("B"), figure("C")])
+            pump()
+            old_docks: list[gui_figure_panel.FigureDock] = panel.docks()
+            old_canvases: list[FigureCanvasQTAgg] = list(panel._canvases)
+            panel.show_page(1)
+            new_figures: list[tuple[str, Figure]] = [
+                figure("A"),
+                figure("B"),
+                figure("C"),
+            ]
+            panel.set_figures(new_figures)
+            pump()
+            docks: list[gui_figure_panel.FigureDock] = panel.docks()
+            assert len(docks) == len(old_docks)
+            for new_dock, old_dock in zip(docks, old_docks, strict=True):
+                assert new_dock is old_dock
+            assert len(panel._canvases) == len(old_canvases)
+            for new_canvas, old_canvas in zip(
+                panel._canvases, old_canvases, strict=True
+            ):
+                assert new_canvas is old_canvas
+            # The raised page did not move.
+            assert panel.current_page() == 1
+            # Each canvas now carries the rebuilt figure.
+            for canvas, (title, fig) in zip(
+                panel._canvases, new_figures, strict=True
+            ):
+                assert canvas.figure is fig
+        finally:
+            window.close()
+            pump()
+
+    def test_changed_set_recreates_and_follows_the_raised_title(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        A rebuild whose titles changed recreates the docks, and the
+        raised page follows its title to the new position.
+        """
+        window, view_menu = docks_window()
+        try:
+            panel = gui_figure_panel.FigurePanel(window, view_menu)
+            panel.set_figures([figure("A"), figure("B"), figure("C")])
+            pump()
+            old_docks: list[gui_figure_panel.FigureDock] = panel.docks()
+            panel.show_page(1)  # raise "B"
+            panel.set_figures([figure("C"), figure("A"), figure("B")])
+            pump()
+            docks: list[gui_figure_panel.FigureDock] = panel.docks()
+            assert [dock.windowTitle() for dock in docks] == ["C", "A", "B"]
+            for new_dock, old_dock in zip(docks, old_docks, strict=True):
+                assert new_dock is not old_dock
+            # The raised page followed its title to the new position.
+            assert panel.docks()[panel.current_page()].windowTitle() == "B"
+        finally:
+            window.close()
+            pump()
+
     def test_save_pages(
         self, qapp: QApplication, tmp_path: Path
     ) -> None:

@@ -1513,6 +1513,13 @@ class LineSearchWorker(QThread):
         )
         done: int = 0
 
+        # The pool's startup latency (spinning up the model workers
+        # and loading the data) is silent until the first point
+        # finishes; say so here, before the session is built, so the
+        # status log explains the quiet stretch right after the job
+        # starts.
+        self.progress_line.emit("Starting model workers…")
+
         session: ModelRunSession = ModelRunSession(
             self._data_path,
             self._model_key,

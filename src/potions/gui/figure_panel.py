@@ -207,14 +207,24 @@ class FigurePanel:
     # ==== Public ==== #
     def set_figures(self, figures: Sequence[tuple[str, Figure]]) -> None:
         """
-        Replace the figure docks with docks for the given figures.
+        Update the figure docks to carry the given figures.
 
-        Every figure is restated at `CANVAS_DPI` — its dpi and the
-        construction-time stamp the high-dpi rescale bases itself
-        on — attached to a fresh canvas, and wrapped in a titled
-        dock.  The previously raised page is kept when its title
-        survives the rebuild, at that title's new position, so a
-        rebuild (e.g. after a plot-selection change or the line
+        When the new figure set has the same titles in the same
+        order as the docks already built, the figures are swapped
+        into the existing canvases in place: the docks, canvases,
+        and *View* toggles all keep their identity, the raised page
+        does not move, and each canvas redraws its new figure on the
+        next event-loop pass.  This is the finish-time refresh path
+        — tearing the docks down and rebuilding them for an
+        unchanged figure set is what made the window unresponsive
+        while the line search's refresh ran on the UI thread.
+
+        Otherwise every figure is restated at `CANVAS_DPI` — its dpi
+        and the construction-time stamp the high-dpi rescale bases
+        itself on — attached to a fresh canvas, and wrapped in a
+        titled dock.  The previously raised page is kept when its
+        title survives the rebuild, at that title's new position, so
+        a rebuild (e.g. after a plot-selection change or the line
         search adding its profile page) does not move the user to a
         different figure; a title that is gone falls back to the
         previous index clamped into the new range.  Qt settles a
@@ -234,6 +244,10 @@ class FigurePanel:
         Args:
             figures: The (page title, figure) pairs, in page order.
         """
+        titles: list[str] = [title for title, _ in figures]
+        if titles == self._titles:
+            self._update_in_place(figures)
+            return
         self._rebuild_generation += 1
         previous_index: int = self._current_index
         previous_title: str | None = (
@@ -422,6 +436,48 @@ class FigurePanel:
     # =================== #
 
     # ==== Internal ==== #
+    def _update_in_place(
+        self, figures: Sequence[tuple[str, Figure]]
+    ) -> None:
+        """
+        Swap new figure data into the existing canvases.
+
+        The callers guarantee the titles match the docks already
+        built, so no dock, canvas, or *View* toggle is created or
+        destroyed: each figure is restated at `CANVAS_DPI` exactly
+        the way a freshly built canvas would state it (dpi, the
+        construction-time stamp, and the high-dpi rescale the canvas
+        constructor would have applied), assigned to the canvas, and
+        queued for a redraw.  The raised page does not move — the
+        docks are untouched — and the *View* toggles keep mirroring
+        the same docks.
+
+        Args:
+            figures: The (page title, figure) pairs, in page order,
+                one per existing canvas.
+        """
+        self._rebuild_generation += 1
+        for canvas, (_, fig) in zip(self._canvases, figures, strict=True):
+            fig.set_dpi(CANVAS_DPI)
+            # `set_dpi` leaves the construction-time `_original_dpi`
+            # stamp in place; the stamp is restated to the canvas dpi
+            # as for a freshly built canvas, and the high-dpi rescale
+            # the canvas constructor applied to the old figure is
+            # restated here too (the constructor's `_set_device_pixel_ratio`
+            # call would now be a no-op, its ratio already recorded).
+            # The stamp and the rescale are private, hence the ignores.
+            fig._original_dpi = CANVAS_DPI  # type: ignore[attr-defined]
+            ratio: float = canvas.device_pixel_ratio
+            if ratio != 1:
+                fig._set_dpi(  # type: ignore[attr-defined]
+                    ratio * CANVAS_DPI, forward=False
+                )
+            # The canvas class is untyped source inside the py.typed
+            # matplotlib package, so the redraw call carries a
+            # type-ignore.
+            canvas.figure = fig
+            canvas.draw_idle()  # type: ignore[no-untyped-call]
+
     def _remove_docks(self) -> None:
         """Take every figure dock out of the window and delete it."""
         for dock in self._docks:
