@@ -4390,11 +4390,13 @@ class MainWindow(QMainWindow):
         the base first — the best point's parameters and results
         are adopted into the window (the panel's cells are updated
         in place to the best point's values and the figures and
-        table refresh), and the status reports the best step and
-        value.  When the base value is finite and the best does not
-        exceed it, nothing is adopted: the parameters and the
-        results on screen stay exactly as they were, and the status
-        says no improvement was found.
+        table refresh, and the refresh raises the profile page so
+        the finished job's figure is the one on screen), and the
+        status reports the best step and value.  When the base
+        value is finite and the best does not exceed it, nothing is
+        adopted: the parameters and the results on screen stay
+        exactly as they were, the user's figure page stays raised,
+        and the status says no improvement was found.
         """
         self._elapsed_timer.stop()
         self._progress_strip.hide()
@@ -4515,7 +4517,10 @@ class MainWindow(QMainWindow):
         self._results = outcome.best_results
         self._last_run_x = outcome.x_best
         self._last_run_mode = outcome.mode
-        self._refresh_from_results()
+        # The refresh raises the profile page: the adopted job's
+        # figure is the one on screen, so its completion cannot be
+        # missed (the page used to be appended unraised).
+        self._refresh_from_results(raise_line_search=True)
         if len(outcome.terms) == 1:
             best_text: str = (
                 f"({outcome.terms[0]} = {best_value:.3g}); the best "
@@ -6064,7 +6069,9 @@ class MainWindow(QMainWindow):
         return run_dir
 
     # ==== Refresh ==== #
-    def _refresh_from_results(self) -> None:
+    def _refresh_from_results(
+        self, raise_line_search: bool = False
+    ) -> None:
         """
         Rebuild the figures and the objective table from the last
         results.
@@ -6087,6 +6094,13 @@ class MainWindow(QMainWindow):
         matrix is drawn as an extra page after the mode's own
         figures, and when a line search has finished, its value
         profile rides along as a further page.
+
+        Args:
+            raise_line_search: Raise the line search's profile page
+                after the rebuild instead of keeping the user's page
+                (the adoption path asks for this, so the finished
+                job's figure is the one on screen).  Without a
+                profile page to raise it changes nothing.
         """
         if self._results is None:
             return
@@ -6216,6 +6230,12 @@ class MainWindow(QMainWindow):
             )
             load_table = build_load_objective_table(rt.objective_functions)
 
+        # The page the rebuild raises: the caller's explicit choice
+        # (the line search adoption raises its own profile page so
+        # the finished job's figure is the one on screen), or None
+        # for the rebuild's default keep-the-user's-page choice.
+        raise_title: str | None = None
+
         # The last finished gradient job's matrix rides along as an
         # extra page, so it stays on screen across runs, mode
         # changes, and plot-selection changes until the next
@@ -6249,14 +6269,15 @@ class MainWindow(QMainWindow):
                     f"bounds; saved to {search.csv_path}."
                 )
             mode_label = "hydro" if search.mode == MODE_HYDRO else "full"
+            search_title = f"Line search ({mode_label})"
             search_fig: Figure = make_line_search_figure(
                 search.profile, search.terms, note
             )
-            figures = figures + (
-                (f"Line search ({mode_label})", search_fig),
-            )
+            figures = figures + ((search_title, search_fig),)
+            if raise_line_search:
+                raise_title = search_title
 
-        self._figure_panel.set_figures(figures)
+        self._figure_panel.set_figures(figures, raise_title=raise_title)
         # A non-empty set of fresh docks is the moment the window's
         # dock layout (restored or default) is applied; see
         # `_on_figure_docks_rebuilt`.

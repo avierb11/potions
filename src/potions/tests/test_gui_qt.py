@@ -46,10 +46,20 @@ import numpy as np
 import pandas as pd
 import pytest
 from matplotlib import rcParams
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.legend import Legend
 from matplotlib.text import Text
-from PySide6.QtCore import QDate, QEvent, QPoint, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import (
+    QDate,
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QSize,
+    Qt,
+)
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -1731,12 +1741,37 @@ def figure_tab_bar(win: gui_window.MainWindow) -> QTabBar:
     The laid-out tab bar the figure docks share.
 
     Exactly one visible bar sits inside the window's own rect.  A
-    restored dock layout (a ``restoreState`` application) can leave
-    the pre-restore area's bar orphaned: never laid out, parked at
-    its default geometry far outside the window, so the window clips
-    it and it is invisible to the user — the geometry filter drops
-    it here for the same reason.
+    teardown rebuild deletes the replaced docks with
+    `deleteLater`, and Qt delivers those deferred deletions only
+    when control returns to the event loop's main iteration — the
+    `processEvents` ticks the pump helper runs never deliver them,
+    so the zombie docks and their tab bars would linger alongside
+    the fresh set.  This window's pending deferred deletions are
+    flushed here first, which is what a real event loop would have
+    delivered.  The flush is scoped to the window's own subtree: a
+    global `sendPostedEvents(None, ...)` would also deliver the
+    deletes earlier tests' torn-down windows left queued, and
+    delivering those from here crashes on state those tests own.
+
+    A restored dock layout (a ``restoreState`` application) can
+    leave the pre-restore area's bar orphaned: never laid out,
+    parked at its default geometry far outside the window, so the
+    window clips it and it is invisible to the user — the geometry
+    filter drops it here for the same reason.
     """
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    for _ in range(3):
+        for obj in [win, *win.findChildren(QObject)]:
+            try:
+                app.sendPostedEvents(obj, QEvent.Type.DeferredDelete)
+            except RuntimeError:
+                # An earlier delivery in this pass cascaded: the
+                # dock's delete destroyed its canvas and layouts,
+                # which the snapshot still lists.  The queued delete
+                # already ran with the C++ object, so there is
+                # nothing left to flush for it.
+                continue
     window_rect: QRect = QRect(0, 0, win.width(), win.height())
     tab_bars: list[QTabBar] = [
         bar
@@ -3511,6 +3546,82 @@ class TestFigureDocks:
             for new_dock, old_dock in zip(docks, old_docks, strict=True):
                 assert new_dock is not old_dock
             # The raised page followed its title to the new position.
+            assert panel.docks()[panel.current_page()].windowTitle() == "B"
+        finally:
+            window.close()
+            pump()
+
+    def test_raise_title_raises_the_rebuilt_page(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        A rebuild with `raise_title` raises that page even though
+        the default would keep the user's previous page.
+        """
+        window, view_menu = docks_window()
+        try:
+            panel = gui_figure_panel.FigurePanel(window, view_menu)
+            panel.set_figures([figure("A"), figure("B"), figure("C")])
+            pump()
+            panel.show_page(0)  # the user is on "A"
+            # The title set grows — a teardown rebuild — and the
+            # caller asks for the new page to be raised.
+            panel.set_figures(
+                [figure("A"), figure("B"), figure("C"), figure("D")],
+                raise_title="D",
+            )
+            pump()
+            assert panel.current_page() == 3
+            assert panel.docks()[panel.current_page()].windowTitle() == "D"
+        finally:
+            window.close()
+            pump()
+
+    def test_raise_title_overrides_the_keep_the_user_s_page_default(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        `raise_title` wins over the previous page's title when the
+        titles are unchanged and the update goes in place: the
+        requested page is raised on the untouched docks.
+        """
+        window, view_menu = docks_window()
+        try:
+            panel = gui_figure_panel.FigurePanel(window, view_menu)
+            panel.set_figures([figure("A"), figure("B"), figure("C")])
+            pump()
+            panel.show_page(0)  # the user is on "A"
+            panel.set_figures(
+                [figure("A"), figure("B"), figure("C")],
+                raise_title="B",
+            )
+            pump()
+            assert panel.current_page() == 1
+            assert panel.docks()[panel.current_page()].windowTitle() == "B"
+        finally:
+            window.close()
+            pump()
+
+    def test_raise_title_outside_the_set_keeps_the_default_choice(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        A `raise_title` that names no page of the new set leaves the
+        rebuild's default page choice in place.
+        """
+        window, view_menu = docks_window()
+        try:
+            panel = gui_figure_panel.FigurePanel(window, view_menu)
+            panel.set_figures([figure("A"), figure("B"), figure("C")])
+            pump()
+            panel.show_page(1)  # the user is on "B"
+            panel.set_figures(
+                [figure("A"), figure("B"), figure("C")],
+                raise_title="D",
+            )
+            pump()
+            # Default: "B" survives at its title and stays raised.
+            assert panel.current_page() == 1
             assert panel.docks()[panel.current_page()].windowTitle() == "B"
         finally:
             window.close()
@@ -6781,7 +6892,7 @@ class TestLineSearch:
         finally:
             close_window(win)
 
-    def test_line_search_keeps_the_figure_page(
+    def test_line_search_adoption_raises_the_profile_page(
         self,
         qapp: QApplication,
         input_data: gui_data.GuiInputData,
@@ -6789,13 +6900,12 @@ class TestLineSearch:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """
-        A finished search adds its profile page without moving the
-        user off the figure they were on: the tab raised before the
-        job is still the raised tab after the figure rebuild, both
-        in the panel's tracker and on the visible bar.  Qt settles
-        the rebuilt tabify chain on a later event-loop pass and
-        raises the first dock there; the rebuild's deferred page
-        re-assertion is what survives it.
+        An adopted, improving search brings the user to its profile
+        page: the rebuild appends the page and raises it — the
+        user's pre-job page is left behind — both in the panel's
+        tracker and on the visible bar.  The appended page used to
+        go up unraised, which made the job's completion easy to
+        miss.
         """
         from ..gui.line_search import write_line_search_csv
 
@@ -6859,7 +6969,88 @@ class TestLineSearch:
             # The profile page was appended, the outcome was adopted...
             assert panel.page_count() == 10
             assert "parameters are in the panel" in win._status_label.text()
-            # ...and the user's page survived the rebuild at its title.
+            # ...and the raised page is the profile page: the user's
+            # page survives the rebuild at its title, but the search
+            # brings the user to the new figure.
+            assert panel._titles[page] == title
+            profile_page: int = panel._titles.index("Line search (full)")
+            assert panel.current_page() == profile_page
+            assert visible_tab(win) == (profile_page, "Line search (full)")
+        finally:
+            close_window(win)
+
+    def test_line_search_no_improvement_keeps_the_figure_page(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A search that finds no improvement leaves the user where they
+        were: the profile page is still appended (the page count
+        grows), but the rebuild keeps the pre-job page raised, both
+        in the panel's tracker and on the visible bar.
+        """
+        from ..gui.line_search import write_line_search_csv
+
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump()
+            win.show()
+            pump()
+            panel: gui_figure_panel.FigurePanel = win._figure_panel
+            assert panel.page_count() == 9
+
+            # The user is on a middle page: a click on its tab.
+            page: int = 5
+            figure_tab_bar(win).setCurrentIndex(page)
+            pump(10)
+            title: str = panel._titles[page]
+            assert panel.current_page() == page
+            assert visible_tab(win) == (page, title)
+
+            # A flat profile: the best value equals the base value's,
+            # so the search finds no improvement.
+            base_x: np.ndarray = win._current_x()
+            t_points: np.ndarray = np.linspace(-0.5, 0.5, 25)
+            t_points[int(np.argmin(np.abs(t_points)))] = 0.0
+            values: np.ndarray = np.full_like(t_points, 0.9)
+            profile: pd.DataFrame = pd.DataFrame(
+                {"value": values, "Streamflow: KGE": values},
+                index=t_points,
+            )
+            csv_path: Path = write_line_search_csv(profile)
+            alt_hydro, alt_rt = synthetic_results(input_data)
+            outcome = gui_window.LineSearchOutcome(
+                error=None,
+                profile=profile,
+                x_best=np.array(base_x),
+                best_results=gui_data.GuiRunResults(alt_hydro, alt_rt),
+                csv_path=csv_path,
+                terms=["Streamflow: KGE"],
+                mode=win._current_mode(),
+                model_key=model_specs.DEFAULT_MODEL_KEY,
+                elapsed_seconds=3.0,
+                failed_points=0,
+                total_points=25,
+            )
+            win._on_finished_line_search(outcome)
+            pump()
+
+            # The profile page was appended, nothing was adopted...
+            assert panel.page_count() == 10
+            assert "no improvement found" in win._status_label.text()
+            # ...and the user's page survived the rebuild, raised.
             assert panel._titles[page] == title
             assert panel.current_page() == page
             assert visible_tab(win) == (page, title)

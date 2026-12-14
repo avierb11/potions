@@ -205,7 +205,11 @@ class FigurePanel:
     # =================== #
 
     # ==== Public ==== #
-    def set_figures(self, figures: Sequence[tuple[str, Figure]]) -> None:
+    def set_figures(
+        self,
+        figures: Sequence[tuple[str, Figure]],
+        raise_title: str | None = None,
+    ) -> None:
         """
         Update the figure docks to carry the given figures.
 
@@ -232,6 +236,15 @@ class FigurePanel:
         first dock there, so the chosen page is re-asserted once
         those queued layout events have run (see `_reassert_page`).
 
+        `raise_title` overrides the page choice: when it is given
+        and names a page of the new set, that page is the one raised
+        (the line search's adoption asks for its own profile page, so
+        the finished job's figure is the one on screen).  A title
+        that is not in the new set leaves the default choice in
+        place.  On the in-place path the raise is immediate — the
+        docks are untouched — and on the rebuild path it goes through
+        the same deferred re-assertion as the default choice.
+
         The old docks are removed *before* the new ones are built:
         Qt's dock state addresses docks by object name, so a
         same-titled figure must have its old dock's name free to
@@ -243,10 +256,16 @@ class FigurePanel:
 
         Args:
             figures: The (page title, figure) pairs, in page order.
+            raise_title: The title of the page to raise after the
+                update, or None to keep the page the user is on (the
+                rebuild's default; the in-place path never moves the
+                page without it).
         """
         titles: list[str] = [title for title, _ in figures]
         if titles == self._titles:
             self._update_in_place(figures)
+            if raise_title is not None and raise_title in titles:
+                self.show_page(titles.index(raise_title))
             return
         self._rebuild_generation += 1
         previous_index: int = self._current_index
@@ -316,6 +335,10 @@ class FigurePanel:
                 target = 0
             if previous_title is not None and previous_title in self._titles:
                 target = self._titles.index(previous_title)
+            if raise_title is not None and raise_title in self._titles:
+                # The caller's explicit choice wins over the
+                # keep-the-user's-page default.
+                target = self._titles.index(raise_title)
             self._docks[target].raise_()
             self._current_index = target
             generation: int = self._rebuild_generation
