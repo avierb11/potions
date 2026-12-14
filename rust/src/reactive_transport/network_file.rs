@@ -1359,6 +1359,23 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_v8_mineral_kinetics_fewer_than_two_eq_consts() {
+        let mut file = east_river_file();
+        file.monod_reactions
+            .get_mut("SOC(s)")
+            .expect("East River carries SOC(s)")
+            .eq_consts
+            .truncate(1);
+
+        let issues = validate_file(&file);
+        assert_eq!(issue_codes(&issues), ["V8"]);
+        assert_eq!(
+            issues[0].message,
+            "mineral 'SOC(s)' carries fewer than two eq_consts"
+        );
+    }
+
+    #[test]
     fn test_validate_v9_hplus_referenced_but_not_primary() {
         let mut file = east_river_file();
         file.primary_species.remove("H+");

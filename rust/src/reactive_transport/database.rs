@@ -295,8 +295,10 @@ pub struct TstReaction {
     #[pyo3(get)]
     pub dependence: HashMap<String, f64>,
     #[pyo3(get)]
+    #[serde(default)]
     pub stoichiometry: HashMap<String, f64>,
     #[pyo3(get)]
+    #[serde(default)]
     pub eq_consts: Vec<f64>,
 }
 
@@ -408,8 +410,10 @@ pub struct MonodReaction {
     #[pyo3(get)]
     pub inhib_terms: HashMap<String, f64>,
     #[pyo3(get)]
+    #[serde(default)]
     pub stoichiometry: HashMap<String, f64>,
     #[pyo3(get)]
+    #[serde(default)]
     pub eq_consts: Vec<f64>,
 }
 
@@ -959,5 +963,42 @@ impl ChemicalDatabase {
         lines.push(summary_section("TST minerals", &tst_names));
         lines.push(summary_section("Monod minerals", &monod_names));
         lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tst_reaction_old_json_without_new_fields_loads() {
+        // Pre-reaction-first kinetics entries lack stoichiometry and
+        // eq_consts; both fields default to empty so old database JSON
+        // still deserializes (the entry is then inert).
+        let json = r#"{
+            "mineral_name": "Pyrite",
+            "label": "Pyrite_old",
+            "rate_constant": -8.0,
+            "dependence": {}
+        }"#;
+        let reaction: TstReaction =
+            serde_json::from_str(json).expect("old-format TST entry must deserialize");
+        assert!(reaction.stoichiometry.is_empty());
+        assert!(reaction.eq_consts.is_empty());
+    }
+
+    #[test]
+    fn monod_reaction_old_json_without_new_fields_loads() {
+        let json = r#"{
+            "mineral_name": "Calcite",
+            "label": "Calcite_old",
+            "rate_constant": -3.0,
+            "monod_terms": {},
+            "inhib_terms": {}
+        }"#;
+        let reaction: MonodReaction =
+            serde_json::from_str(json).expect("old-format Monod entry must deserialize");
+        assert!(reaction.stoichiometry.is_empty());
+        assert!(reaction.eq_consts.is_empty());
     }
 }

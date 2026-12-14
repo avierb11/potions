@@ -260,7 +260,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     networks as changed.
   - **Old pickled `ReactionNetwork` / `ChemicalDatabase` /
     `MineralSpecies` objects are not loadable** (field layout changed);
-    no migration is provided.
+    no migration is provided. Database JSON is forward-compatible:
+    kinetics entries missing `stoichiometry` / `eq_consts` deserialize
+    with empty values (inert reactions), so old database files still
+    load.
   - The default database is restructured accordingly; the kinetics-only
     minerals it carries without reaction data (CH2O, Calcite, Iron,
     SOC, …) keep empty stoichiometry and remain inert until a reaction
