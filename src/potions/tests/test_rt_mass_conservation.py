@@ -313,6 +313,13 @@ def test_mypy_rejects_an_unweighted_coupling_matrix(tmp_path: Path) -> None:
     `--follow-imports=silent` keeps the check to the snippet's own errors - the
     package's pre-existing errors stay out of the count, which is why the
     assertions are made on the snippet's lines and never on the totals.
+
+    `--no-incremental` keeps that path filter honest. The snippet's bytes are
+    fixed but it is rewritten to a fresh `tmp_path` on every run, and mypy's
+    shared module cache can hand back a previous run's result for identical
+    content - stamped with that older path. The stale path defeats the
+    `str(snippet)` filter and yields a spurious zero-error result; a full
+    re-analysis always reports the current snippet's path.
     """
     if subprocess.run(
         [sys.executable, "-m", "mypy", "--version"], capture_output=True
@@ -330,6 +337,7 @@ def test_mypy_rejects_an_unweighted_coupling_matrix(tmp_path: Path) -> None:
             "mypy",
             "--strict",
             "--follow-imports=silent",
+            "--no-incremental",
             str(snippet),
         ],
         capture_output=True,
