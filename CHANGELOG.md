@@ -244,6 +244,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 > **Breaking changes** — the following alter public behavior or APIs.
 
+- **Reaction-first mineral kinetics: stoichiometry and equilibrium
+  constants moved from minerals onto reactions.** `MineralSpecies` is
+  now `{name, molar_mass, molar_volume}`; `TstReaction` and
+  `MonodReaction` carry trailing `stoichiometry: dict[str, float]` and
+  `eq_consts: list[float]` fields (Python dataclasses and the Rust
+  structs behind them). Each labeled kinetics entry of a mineral owns
+  the reaction. Consequences:
+  - **Network YAML format change:** mineral entries no longer carry
+    `stoichiometry` / `eq_consts`; kinetics entries carry them (both
+    new fields default to empty when absent, so pre-existing files
+    still load, but kinetics entries without stoichiometry are inert).
+    The canonical YAML bytes therefore change, and **every saved
+    network's fingerprint changes** — the GUI sees all previously saved
+    networks as changed.
+  - **Old pickled `ReactionNetwork` / `ChemicalDatabase` /
+    `MineralSpecies` objects are not loadable** (field layout changed);
+    no migration is provided.
+  - The default database is restructured accordingly; the kinetics-only
+    minerals it carries without reaction data (CH2O, Calcite, Iron,
+    SOC, …) keep empty stoichiometry and remain inert until a reaction
+    is defined for them.
+  - `mineral_stoichiometry` (and the Rust `mineral_stoichiometry_rust`)
+    source each mineral's column from its kinetics reaction (TST over
+    Monod when both exist); minerals without kinetics contribute an
+    all-zero column.
+  - Fixed: `get_single_mineral_reaction` reported `"tst"` for minerals
+    whose only kinetics entry was a Monod reaction; it now reports
+    `"monod"`.
 - **The `{mineral}_rate_{zone}` result columns are now reported per unit
   area of each zone's own footprint (mol per m² of that zone's area per
   day), not per liter of its water (mol per L per day).** The zone solver
