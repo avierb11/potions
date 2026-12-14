@@ -33,8 +33,6 @@ class SecondarySpecies:
 class MineralSpecies:
     name: str  # Name of the species
     molar_mass: float  # Molar mass, in grams per mole, of this species
-    stoichiometry: dict[str, float]  # Stiochiometry describing this mineral species
-    eq_consts: list[float]
     molar_volume: float  # Molar volume of this mineral, in grams per mole
 
 
@@ -56,12 +54,16 @@ class MineralKineticReaction:
 @dataclass(frozen=True)
 class TstReaction(MineralKineticReaction):
     dependence: dict[str, float]  # Dependence of these reactions on other species
+    stoichiometry: dict[str, float]  # Stoichiometry of this reaction
+    eq_consts: list[float]  # Equilibrium constants for this reaction
 
 
 @dataclass(frozen=True)
 class MonodReaction(MineralKineticReaction):
     monod_terms: dict[str, float]
     inhib_terms: dict[str, float]
+    stoichiometry: dict[str, float]  # Stoichiometry of this reaction
+    eq_consts: list[float]  # Equilibrium constants for this reaction
 
 
 @dataclass

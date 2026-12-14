@@ -528,8 +528,6 @@ class SecondarySpecies:
 class MineralSpecies:
     name: str
     molar_mass: float
-    stoichiometry: dict[str, float]
-    eq_consts: list[float]
     molar_volume: float
 
 @dataclass
@@ -538,6 +536,8 @@ class TstReaction:
     label: str
     rate_constant: float
     dependence: dict[str, float]
+    stoichiometry: dict[str, float]
+    eq_consts: list[float]
 
 @dataclass
 class MonodReaction:
@@ -546,6 +546,8 @@ class MonodReaction:
     rate_constant: float
     monod_terms: dict[str, float]
     inhib_terms: dict[str, float]
+    stoichiometry: dict[str, float]
+    eq_consts: list[float]
 
 MineralKineticReaction = TstReaction | MonodReaction
 

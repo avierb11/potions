@@ -313,14 +313,15 @@ def test_core_database_carries_pyrite_simple() -> None:
 
     mineral = database.mineral_species["Pyrite_Simple(s)"]
     assert mineral.name == "Pyrite_Simple(s)"
-    assert mineral.stoichiometry == {"H+": 1.0, "Pyrite_Simple(s)": -1.0}
-    assert mineral.eq_consts[1] == pytest.approx(LOG10_K_PYRITE_SIMPLE)
 
     reaction = database.tst_reactions["Pyrite_Simple(s)"]["default"]
     assert reaction.mineral_name == "Pyrite_Simple(s)"
     assert reaction.label == "default"
     assert reaction.rate_constant == pytest.approx(-6.0)
     assert reaction.dependence == {}
+    # Stoichiometry and equilibrium constants live on the reaction.
+    assert reaction.stoichiometry == {"H+": 1.0, "Pyrite_Simple(s)": -1.0}
+    assert reaction.eq_consts[1] == pytest.approx(LOG10_K_PYRITE_SIMPLE)
 
 
 def test_python_database_carries_pyrite_simple() -> None:
@@ -330,14 +331,15 @@ def test_python_database_carries_pyrite_simple() -> None:
 
     mineral = database.mineral_species["Pyrite_Simple(s)"]
     assert mineral.name == "Pyrite_Simple(s)"
-    assert mineral.stoichiometry == {"H+": 1.0, "Pyrite_Simple(s)": -1.0}
-    assert mineral.eq_consts[1] == pytest.approx(LOG10_K_PYRITE_SIMPLE)
 
     reaction = database.tst_reactions["Pyrite_Simple(s)"]["default"]
     assert reaction.mineral_name == "Pyrite_Simple(s)"
     assert reaction.label == "default"
     assert reaction.rate_constant == pytest.approx(-6.0)
     assert reaction.dependence == {}
+    # Stoichiometry and equilibrium constants live on the reaction.
+    assert reaction.stoichiometry == {"H+": 1.0, "Pyrite_Simple(s)": -1.0}
+    assert reaction.eq_consts[1] == pytest.approx(LOG10_K_PYRITE_SIMPLE)
 
 
 def test_east_river_network_orders_and_validates() -> None:

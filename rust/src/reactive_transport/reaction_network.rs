@@ -81,9 +81,13 @@ impl ReactionNetwork {
 
     /// Mineral dissolution stoichiometry as (species rows x mineral columns):
     /// entry `i, j` is the stoichiometric coefficient of species `i` in the
-    /// dissolution reaction of mineral `j` (negative for reactants). When the
-    /// network has no minerals the matrix is empty, matching the historical
-    /// empty-DataFrame behavior of the polars boundary.
+    /// dissolution reaction of mineral `j` (negative for reactants). Minerals
+    /// without kinetics contribute an all-zero column; when the network has no
+    /// minerals the matrix is empty, matching the historical empty-DataFrame
+    /// behavior of the polars boundary.
+    ///
+    /// The stoichiometry lives on the mineral's kinetic reactions (TST over
+    /// Monod when both exist), mirroring `tst_params`.
     pub fn mineral_stoichiometry_rust(&self) -> Array2<f64> {
         if self.mineral.is_empty() {
             return Array2::zeros((0, 0));
@@ -93,8 +97,21 @@ impl ReactionNetwork {
         let mut stoich: Array2<f64> = Array2::zeros((self.num_species(), self.mineral.len()));
 
         for (col, m) in self.mineral.iter().enumerate() {
-            for (row, s_name) in species_names.iter().enumerate() {
-                stoich[(row, col)] = m.stoichiometry.get(s_name).copied().unwrap_or(0.0);
+            let kinetics: Option<&HashMap<String, f64>> = self
+                .mineral_kinetics
+                .tst_reactions
+                .get(&m.name)
+                .map(|rxn| &rxn.stoichiometry)
+                .or_else(|| {
+                    self.mineral_kinetics
+                        .monod_reactions
+                        .get(&m.name)
+                        .map(|rxn| &rxn.stoichiometry)
+                });
+            if let Some(stoichiometry) = kinetics {
+                for (row, s_name) in species_names.iter().enumerate() {
+                    stoich[(row, col)] = stoichiometry.get(s_name).copied().unwrap_or(0.0);
+                }
             }
         }
 
@@ -282,17 +299,26 @@ impl ReactionNetwork {
         for (row, m) in self.mineral.iter().enumerate() {
             if let Some(rxn) = self.mineral_kinetics.tst_reactions.get(&m.name) {
                 // This reaction is a TST reaction
-                min_eq_consts.push((10_f64).powf(m.eq_consts[1]));
+                // A constant series too short to hold the 25 °C value
+                // (the database's reaction-only minerals) yields an
+                // equilibrium constant of 1, leaving the rate at zero —
+                // same guard shape as database_views.log10_k.
+                let eq_const: f64 = if rxn.eq_consts.len() > 1 {
+                    (10_f64).powf(rxn.eq_consts[1])
+                } else {
+                    1.0
+                };
+                min_eq_consts.push(eq_const);
 
                 for (col, spec) in species_names.iter().enumerate() {
-                    // Solubility-product exponent: the database stoichiometric
-                    // coefficient of the species.  The mineral's own column is
-                    // zero, because a pure phase has unit activity and does not
-                    // enter Q.
+                    // Solubility-product exponent: the reaction's
+                    // stoichiometric coefficient of the species.  The mineral's
+                    // own column is zero, because a pure phase has unit
+                    // activity and does not enter Q.
                     stoich[(row, col)] = if spec == &m.name {
                         0.0
                     } else {
-                        m.stoichiometry.get(spec).copied().unwrap_or(0.0)
+                        rxn.stoichiometry.get(spec).copied().unwrap_or(0.0)
                     };
                     // Forward-rate dependence exponent: the reaction lists no
                     // dependence for most species, which means a factor of 1.

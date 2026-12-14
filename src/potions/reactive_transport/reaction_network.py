@@ -205,7 +205,9 @@ class ReactionNetwork:
         mineral_stoich_df: DataFrame = self.species
         for mineral in self.mineral:
             if mineral.name in self.mineral_kinetics.tst_reactions:
-                stoich: dict[str, float] = dict(mineral.stoichiometry)
+                stoich: dict[str, float] = dict(
+                    self.mineral_kinetics.tst_reactions[mineral.name].stoichiometry
+                )
                 stoich[mineral.name] = 0.0  # pure phase: unit activity
                 mineral_stoich_df[mineral.name] = stoich
             else:
@@ -224,15 +226,21 @@ class ReactionNetwork:
             tst_dep_df[name] = reaction.dependence
         tst_dep_df = tst_dep_df.drop(columns="type").fillna(0.0).T[self.species_order]
 
-        # Equilibrium constants (linear scale: 10 ** log10_K)
+        # Equilibrium constants (linear scale: 10 ** log10_K).  A reaction
+        # whose series is too short to hold the 25 °C value (the database's
+        # reaction-only minerals) gets an equilibrium constant of 1,
+        # leaving its rate at zero — same guard shape as
+        # database_views.log10_k.
+        min_eq_consts: list[float] = []
+        for mineral in self.mineral:
+            kinetic = self.mineral_kinetics.tst_reactions.get(mineral.name)
+            if kinetic is None or len(kinetic.eq_consts) <= 1:
+                min_eq_consts.append(1.0)
+            else:
+                min_eq_consts.append(10.0 ** kinetic.eq_consts[1])
 
         min_eq_const: Series = Series(
-            [
-                (10.0 ** x.eq_consts[1])
-                if x.name in self.mineral_kinetics.tst_reactions
-                else 1.0
-                for x in self.mineral
-            ],
+            min_eq_consts,
             index=[x.name for x in self.mineral],
         ).astype(float)
 
@@ -279,12 +287,26 @@ class ReactionNetwork:
     def mineral_stoichiometry(self) -> DataFrame:
         """
         Return a dataframe of of the mineral stoichiometry
+
+        Stoichiometry lives on each mineral's kinetic reactions (TST over
+        Monod when both exist); minerals without kinetics contribute an
+        all-zero column.
         """
         stoich_df: DataFrame = self.species
 
         mineral_names: list[str] = []
         for mineral in self.mineral:
-            stoich_df[mineral.name] = mineral.stoichiometry
+            if mineral.name in self.mineral_kinetics.tst_reactions:
+                stoich: dict[str, float] = dict(
+                    self.mineral_kinetics.tst_reactions[mineral.name].stoichiometry
+                )
+            elif mineral.name in self.mineral_kinetics.monod_reactions:
+                stoich = dict(
+                    self.mineral_kinetics.monod_reactions[mineral.name].stoichiometry
+                )
+            else:
+                stoich = {}
+            stoich_df[mineral.name] = stoich
             mineral_names.append(mineral.name)
 
         return stoich_df[mineral_names].copy().fillna(0.0)

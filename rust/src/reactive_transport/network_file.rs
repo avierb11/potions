@@ -80,10 +80,6 @@ pub struct FileSecondarySpecies {
 pub struct FileMineralSpecies {
     pub name: String,
     pub molar_mass: f64,
-    #[serde(default)]
-    pub stoichiometry: BTreeMap<String, f64>,
-    #[serde(default)]
-    pub eq_consts: Vec<f64>,
     pub molar_volume: f64,
 }
 
@@ -103,6 +99,10 @@ pub struct FileTstReaction {
     pub rate_constant: f64,
     #[serde(default)]
     pub dependence: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub stoichiometry: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub eq_consts: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -114,6 +114,10 @@ pub struct FileMonodReaction {
     pub monod_terms: BTreeMap<String, f64>,
     #[serde(default)]
     pub inhib_terms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub stoichiometry: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub eq_consts: Vec<f64>,
 }
 
 #[pyclass(module = "potions.core")]
@@ -232,8 +236,6 @@ impl NetworkFile {
                         FileMineralSpecies {
                             name: s.name.clone(),
                             molar_mass: s.molar_mass,
-                            stoichiometry: keep(&s.stoichiometry),
-                            eq_consts: s.eq_consts.clone(),
                             molar_volume: s.molar_volume,
                         },
                     )
@@ -270,6 +272,8 @@ impl NetworkFile {
                                 .iter()
                                 .map(|(dk, dv)| (dk.clone(), *dv))
                                 .collect(),
+                            stoichiometry: keep(&r.stoichiometry),
+                            eq_consts: r.eq_consts.clone(),
                         },
                     )
                 })
@@ -295,6 +299,8 @@ impl NetworkFile {
                                 .iter()
                                 .map(|(dk, dv)| (dk.clone(), *dv))
                                 .collect(),
+                            stoichiometry: keep(&r.stoichiometry),
+                            eq_consts: r.eq_consts.clone(),
                         },
                     )
                 })
@@ -317,15 +323,7 @@ impl NetworkFile {
         let mineral: Vec<MineralSpecies> = self
             .mineral_species
             .values()
-            .map(|e| {
-                MineralSpecies::new(
-                    e.name.clone(),
-                    e.molar_mass,
-                    e.stoichiometry.clone().into_iter().collect(),
-                    e.eq_consts.clone(),
-                    e.molar_volume,
-                )
-            })
+            .map(|e| MineralSpecies::new(e.name.clone(), e.molar_mass, e.molar_volume))
             .collect();
         let secondary: Vec<SecondarySpecies> = self
             .secondary_species
@@ -364,6 +362,8 @@ impl NetworkFile {
                         e.label.clone(),
                         e.rate_constant,
                         e.dependence.clone().into_iter().collect(),
+                        e.stoichiometry.clone().into_iter().collect(),
+                        e.eq_consts.clone(),
                     ),
                 )
             })
@@ -380,6 +380,8 @@ impl NetworkFile {
                         e.rate_constant,
                         e.monod_terms.clone().into_iter().collect(),
                         e.inhib_terms.clone().into_iter().collect(),
+                        e.stoichiometry.clone().into_iter().collect(),
+                        e.eq_consts.clone(),
                     ),
                 )
             })
@@ -478,8 +480,9 @@ fn file_carried_names(file: &NetworkFile) -> BTreeSet<String> {
 }
 
 /// The file's stoichiometries in deterministic order — secondary,
-/// mineral, then exchange, each in `BTreeMap` key order — tagged with
-/// the section label the rule messages use.
+/// then mineral kinetics entries (TST before Monod), then exchange,
+/// each in `BTreeMap` key order — tagged with the section label the
+/// rule messages use.
 fn file_stoichiometries<'a>(
     file: &'a NetworkFile,
 ) -> Vec<(&'static str, &'a str, &'a BTreeMap<String, f64>)> {
@@ -487,9 +490,14 @@ fn file_stoichiometries<'a>(
         .values()
         .map(|s| ("secondary species", s.name.as_str(), &s.stoichiometry))
         .chain(
-            file.mineral_species
+            file.tst_reactions
                 .values()
-                .map(|s| ("mineral", s.name.as_str(), &s.stoichiometry)),
+                .map(|r| ("mineral", r.mineral_name.as_str(), &r.stoichiometry)),
+        )
+        .chain(
+            file.monod_reactions
+                .values()
+                .map(|r| ("mineral", r.mineral_name.as_str(), &r.stoichiometry)),
         )
         .chain(
             file.exchange_reactions
@@ -514,9 +522,10 @@ fn issue(code: &str, message: impl Into<String>) -> NetworkValidationIssue {
 /// - V1 at least one primary aqueous species.
 /// - V2 species names unique across all five species sections
 ///   (primary, secondary, mineral, exchange, implicit X-).
-/// - V3 every stoichiometry key (secondary/mineral/exchange) resolves
-///   to a carried species (V3 set = primary ∪ secondary ∪ mineral ∪
-///   exchange names ∪ {X-} when the exchange section is non-empty).
+/// - V3 every stoichiometry key (secondary / mineral kinetics /
+///   exchange) resolves to a carried species (V3 set = primary ∪
+///   secondary ∪ mineral ∪ exchange names ∪ {X-} when the exchange
+///   section is non-empty).
 /// - V4 every secondary species appears in its own stoichiometry with
 ///   a negative coefficient (the database's self-term convention), and
 ///   every exchange product appears in its own stoichiometry with a
@@ -527,8 +536,11 @@ fn issue(code: &str, message: impl Into<String>) -> NetworkValidationIssue {
 ///   its map key, label is non-empty.
 /// - V7 every kinetics dependence / monod_terms / inhib_terms key
 ///   resolves to a network species (the V3 set).
-/// - V8 every secondary and mineral carries at least two eq_consts
-///   (the solver reads index 1).
+/// - V8 every secondary species carries at least two eq_consts, and
+///   so does the kinetics entry of every carried mineral (the
+///   solver reads index 1; a reaction-only kinetics entry whose
+///   mineral the file does not carry is never solved and stays
+///   unchecked).
 /// - V9 H+ referenced in any stoichiometry exists as a primary.
 /// - W1 the network has no H+ (no charge-balance row; warn only).
 /// - W2 an exchange section is present but no stoichiometry
@@ -672,7 +684,9 @@ pub fn validate_file(file: &NetworkFile) -> Vec<NetworkValidationIssue> {
         }
     }
 
-    // V8: secondary and mineral species carry at least two eq_consts.
+    // V8: secondary species carry at least two eq_consts, as does the
+    // kinetics entry of every carried mineral (a reaction-only entry
+    // is never solved and stays unchecked).
     for (name, entry) in &file.secondary_species {
         if entry.eq_consts.len() < 2 {
             issues.push(issue(
@@ -681,8 +695,17 @@ pub fn validate_file(file: &NetworkFile) -> Vec<NetworkValidationIssue> {
             ));
         }
     }
-    for (name, entry) in &file.mineral_species {
-        if entry.eq_consts.len() < 2 {
+    for (name, eq_consts) in file
+        .tst_reactions
+        .iter()
+        .map(|(name, entry)| (name, &entry.eq_consts))
+        .chain(
+            file.monod_reactions
+                .iter()
+                .map(|(name, entry)| (name, &entry.eq_consts)),
+        )
+    {
+        if file.mineral_species.contains_key(name) && eq_consts.len() < 2 {
             issues.push(issue(
                 "V8",
                 format!("mineral '{name}' carries fewer than two eq_consts"),
@@ -918,7 +941,8 @@ mod tests {
 
         // N1 proof: the database's CO2(aq) stoichiometry carries an `H2O`
         // key that is not a species the network carries; it must be gone,
-        // and no entry in any section may carry an `H2O` key.
+        // and no entry in any section (mineral kinetics included) may
+        // carry an `H2O` key.
         assert_eq!(
             section_key_names(&co2.stoichiometry),
             ["CO2(aq)", "H+", "HCO3-"]
@@ -927,7 +951,8 @@ mod tests {
             .secondary_species
             .values()
             .map(|s| &s.stoichiometry)
-            .chain(file.mineral_species.values().map(|s| &s.stoichiometry))
+            .chain(file.tst_reactions.values().map(|r| &r.stoichiometry))
+            .chain(file.monod_reactions.values().map(|r| &r.stoichiometry))
             .chain(file.exchange_reactions.values().map(|e| &e.stoichiometry))
         {
             assert!(!stoich.contains_key("H2O"));
@@ -1235,11 +1260,13 @@ mod tests {
         file.monod_reactions.insert(
             "Calcite(s)".to_string(),
             FileMonodReaction {
-                mineral_name: calcite_tst.mineral_name,
-                label: calcite_tst.label,
+                mineral_name: calcite_tst.mineral_name.clone(),
+                label: calcite_tst.label.clone(),
                 rate_constant: calcite_tst.rate_constant,
                 monod_terms: BTreeMap::new(),
                 inhib_terms: BTreeMap::new(),
+                stoichiometry: calcite_tst.stoichiometry.clone(),
+                eq_consts: calcite_tst.eq_consts.clone(),
             },
         );
 
@@ -1351,21 +1378,27 @@ mod tests {
     fn test_validate_w1_no_hplus() {
         let mut file = east_river_file();
         file.primary_species.remove("H+");
-        for stoich in file
+        let mut stoichs: Vec<&mut BTreeMap<String, f64>> = file
             .secondary_species
             .values_mut()
             .map(|s| &mut s.stoichiometry)
             .chain(
-                file.mineral_species
+                file.tst_reactions
                     .values_mut()
-                    .map(|s| &mut s.stoichiometry),
+                    .map(|r| &mut r.stoichiometry),
+            )
+            .chain(
+                file.monod_reactions
+                    .values_mut()
+                    .map(|r| &mut r.stoichiometry),
             )
             .chain(
                 file.exchange_reactions
                     .values_mut()
                     .map(|e| &mut e.stoichiometry),
             )
-        {
+            .collect();
+        for stoich in stoichs {
             stoich.remove("H+");
         }
 

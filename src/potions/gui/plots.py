@@ -2130,6 +2130,35 @@ def reaction_equation_texts(
     ]
 
 
+def mineral_reaction_stoichiometries(
+    network: pt.ReactionNetwork,
+) -> list[Mapping[str, float]]:
+    """
+    The kinetic reactions' stoichiometries, ordered like the minerals.
+
+    Stoichiometry lives on the labeled kinetic reactions, so each mineral
+    is looked up in the network's TST entries first, then its Monod
+    entries — the same preference the reaction network itself uses.
+    Minerals without a kinetic reaction (inert minerals) contribute
+    nothing, and neither do entries whose stoichiometry is empty.
+
+    Args:
+        network: The reaction network to read.
+
+    Returns:
+        The stoichiometry mappings in `network.mineral` order.
+    """
+    kinetics = network.mineral_kinetics
+    stoichiometries: list[Mapping[str, float]] = []
+    for mineral in network.mineral:
+        reaction = kinetics.tst_reactions.get(
+            mineral.name
+        ) or kinetics.monod_reactions.get(mineral.name)
+        if reaction is not None and reaction.stoichiometry:
+            stoichiometries.append(reaction.stoichiometry)
+    return stoichiometries
+
+
 def reaction_sections(network: pt.ReactionNetwork) -> list[ReactionSection]:
     """
     The network's reactions, grouped into the reactions page's sections.
@@ -2163,9 +2192,7 @@ def reaction_sections(network: pt.ReactionNetwork) -> list[ReactionSection]:
             ),
             ReactionSection(
                 MINERAL_SECTION_HEADING,
-                reaction_equation_texts(
-                    [mineral.stoichiometry for mineral in network.mineral]
-                ),
+                reaction_equation_texts(mineral_reaction_stoichiometries(network)),
             ),
         )
         if section.equations

@@ -6339,10 +6339,6 @@ class TestNetworkDraft:
             assert mineral.name == new_mineral.name
             assert mineral.molar_mass == new_mineral.molar_mass
             assert mineral.molar_volume == new_mineral.molar_volume
-            assert (
-                tuple(mineral.eq_consts) == tuple(new_mineral.eq_consts)
-            )
-            assert kept(mineral.stoichiometry) == new_mineral.stoichiometry
         for exchange, new_exchange in zip(
             network.exchange_species, rebuilt.exchange_species
         ):
@@ -6360,6 +6356,8 @@ class TestNetworkDraft:
             assert match_tst.label == original_tst.label
             assert match_tst.rate_constant == original_tst.rate_constant
             assert dict(match_tst.dependence) == dict(original_tst.dependence)
+            assert kept(original_tst.stoichiometry) == match_tst.stoichiometry
+            assert match_tst.eq_consts == original_tst.eq_consts
         for mineral_name, original_monod in (
             network.mineral_kinetics.monod_reactions.items()
         ):
@@ -6377,6 +6375,8 @@ class TestNetworkDraft:
                 dict(match_monod.inhib_terms)
                 == dict(original_monod.inhib_terms)
             )
+            assert kept(original_monod.stoichiometry) == match_monod.stoichiometry
+            assert match_monod.eq_consts == original_monod.eq_consts
 
     def test_seed_draft_is_clean(self) -> None:
         draft: gui_network_editor.NetworkDraft = self._seed_draft()
@@ -6476,6 +6476,7 @@ class TestNetworkDraft:
                     label="extra",
                     log10_k=0.0,
                     dependence=(),
+                    eq_consts=(0.0, 1.0),
                 ),
             ),
         )

@@ -79,12 +79,10 @@ class DraftSecondary:
 
 @dataclass(frozen=True, slots=True)
 class DraftMineral:
-    """A draft mineral species."""
+    """A draft mineral species (no stoichiometry)."""
 
     name: str
     molar_mass: float
-    stoichiometry: tuple[tuple[str, float], ...]
-    eq_consts: tuple[float, ...]
     molar_volume: float
 
 
@@ -106,6 +104,8 @@ class DraftTst:
     label: str
     log10_k: float
     dependence: tuple[tuple[str, float], ...]
+    stoichiometry: tuple[tuple[str, float], ...] = ()
+    eq_consts: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +117,8 @@ class DraftMonod:
     log10_k: float
     monod_terms: tuple[tuple[str, float], ...]
     inhib_terms: tuple[tuple[str, float], ...]
+    stoichiometry: tuple[tuple[str, float], ...] = ()
+    eq_consts: tuple[float, ...] = ()
 
 
 # ==== Draft machinery ==== #
@@ -324,8 +326,6 @@ class NetworkDraft:
                 DraftMineral(
                     name=s.name,
                     molar_mass=s.molar_mass,
-                    stoichiometry=terms(s.stoichiometry),
-                    eq_consts=tuple(s.eq_consts),
                     molar_volume=s.molar_volume,
                 )
                 for s in network.mineral
@@ -345,6 +345,8 @@ class NetworkDraft:
                     label=r.label,
                     log10_k=r.rate_constant,
                     dependence=tuple(sorted(r.dependence.items())),
+                    stoichiometry=terms(r.stoichiometry),
+                    eq_consts=tuple(r.eq_consts),
                 )
                 for r in sorted(kinetics.tst_reactions.values(),
                                 key=lambda r: r.mineral_name)
@@ -356,6 +358,8 @@ class NetworkDraft:
                     log10_k=r.rate_constant,
                     monod_terms=tuple(sorted(r.monod_terms.items())),
                     inhib_terms=tuple(sorted(r.inhib_terms.items())),
+                    stoichiometry=terms(r.stoichiometry),
+                    eq_consts=tuple(r.eq_consts),
                 )
                 for r in sorted(kinetics.monod_reactions.values(),
                                 key=lambda r: r.mineral_name)
@@ -397,8 +401,6 @@ class NetworkDraft:
                 pt.MineralSpecies(
                     m.name,
                     m.molar_mass,
-                    dict(m.stoichiometry),
-                    list(m.eq_consts),
                     m.molar_volume,
                 )
                 for m in self.mineral
@@ -408,6 +410,8 @@ class NetworkDraft:
                     t.mineral_name: pt.TstReaction(
                         t.mineral_name, t.label, t.log10_k,
                         dict(t.dependence),
+                        dict(t.stoichiometry),
+                        list(t.eq_consts),
                     )
                     for t in self.tst
                 },
@@ -418,6 +422,8 @@ class NetworkDraft:
                         m.log10_k,
                         dict(m.monod_terms),
                         dict(m.inhib_terms),
+                        dict(m.stoichiometry),
+                        list(m.eq_consts),
                     )
                     for m in self.monod
                 },
@@ -474,11 +480,15 @@ def dangling_reference_issues(draft: NetworkDraft) -> list[str]:
                     f"V3: stoichiometry of secondary species "
                     f"'{secondary.name}' references unknown species '{key}'"
                 )
-    for mineral in draft.mineral:
-        for key, _ in mineral.stoichiometry:
+    kinetic_entries: tuple[DraftTst | DraftMonod, ...] = (
+        *draft.tst,
+        *draft.monod,
+    )
+    for entry in kinetic_entries:
+        for key, _ in entry.stoichiometry:
             if key not in carried:
                 issues.append(
-                    f"V3: stoichiometry of mineral '{mineral.name}' "
+                    f"V3: stoichiometry of mineral '{entry.mineral_name}' "
                     f"references unknown species '{key}'"
                 )
     for exchange in draft.exchange:
@@ -655,8 +665,6 @@ ROWS_VISIBLE_BY_SECTION: dict[str, tuple[str, ...]] = {
         "name",
         "molar_mass",
         "molar_volume",
-        "eq_consts",
-        "stoichiometry",
         "buttons",
     ),
     "exchange": (
@@ -670,21 +678,24 @@ ROWS_VISIBLE_BY_SECTION: dict[str, tuple[str, ...]] = {
 
 # The entry shapes the detail pane can edit: all four draft
 # types, and the subset that carries a stoichiometry table
-# (the primary types have none).
+# (the primary types and the minerals have none — a mineral's
+# reaction lives on its kinetics entry).
 SpeciesEntry: TypeAlias = (
     DraftPrimary | DraftSecondary | DraftMineral | DraftExchange
 )
-StoichEntry: TypeAlias = DraftSecondary | DraftMineral | DraftExchange
+StoichEntry: TypeAlias = DraftSecondary | DraftExchange
 
 
-# (log10 k, TST dependence, Monod terms, inhib terms) seeded from
-# the database's reaction of the same mineral/kind/label; the
-# list not matching the kind is empty.
+# (log10 k, TST dependence, Monod terms, inhib terms, stoichiometry,
+# eq_consts) seeded from the database's reaction of the same
+# mineral/kind/label; the lists not matching the kind are empty.
 SeededKinetic: TypeAlias = tuple[
     float,
     list[tuple[str, float]],
     list[tuple[str, float]],
     list[tuple[str, float]],
+    list[tuple[str, float]],
+    list[float],
 ]
 
 
@@ -1382,14 +1393,6 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                 DraftMineral(
                     mineral.name,
                     mineral.molar_mass,
-                    tuple(
-                        (key, value)
-                        for key, value in sorted(
-                            mineral.stoichiometry.items()
-                        )
-                        if key in carried
-                    ),
-                    tuple(mineral.eq_consts),
                     mineral.molar_volume,
                 )
             )
@@ -1557,7 +1560,7 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         for index, key in enumerate(DETAIL_ROW_KEYS):
             self._detail_form.setRowVisible(index, key in visible)
         self._set_detail_fields(entry)
-        if isinstance(entry, (DraftSecondary, DraftMineral, DraftExchange)):
+        if isinstance(entry, (DraftSecondary, DraftExchange)):
             self._rebuild_stoich_rows(entry)
         else:
             self._stoich_table.setRowCount(0)
@@ -1582,7 +1585,6 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         elif isinstance(entry, DraftMineral):
             self._molar_mass_spin.setValue(entry.molar_mass)
             self._molar_volume_spin.setValue(entry.molar_volume)
-            self._set_eq_consts(entry.eq_consts)
         else:
             self._charge_spin.setValue(entry.charge)
             self._log10_k_spin.setValue(entry.log10_k_eq)
@@ -1671,9 +1673,7 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         if selection is None:
             return
         entry: SpeciesEntry | None = self._selected_entry(*selection)
-        if not isinstance(
-            entry, (DraftSecondary, DraftMineral, DraftExchange)
-        ):
+        if not isinstance(entry, (DraftSecondary, DraftExchange)):
             return
         options: list[str] = self._stoich_options(entry)
         if not options:
@@ -1690,9 +1690,7 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         if selection is None:
             return
         entry: SpeciesEntry | None = self._selected_entry(*selection)
-        if not isinstance(
-            entry, (DraftSecondary, DraftMineral, DraftExchange)
-        ):
+        if not isinstance(entry, (DraftSecondary, DraftExchange)):
             return
         rows: list[tuple[str, float]] = self._collect_stoich_rows()
         if not rows:
@@ -1716,10 +1714,6 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
             secondary: DraftSecondary = replace(entry, stoichiometry=stoich)
             updated: StoichEntry = secondary
             self._draft = self._draft.upsert_secondary(secondary)
-        elif isinstance(entry, DraftMineral):
-            mineral: DraftMineral = replace(entry, stoichiometry=stoich)
-            updated = mineral
-            self._draft = self._draft.upsert_mineral(mineral)
         else:
             exchange: DraftExchange = replace(entry, stoichiometry=stoich)
             updated = exchange
@@ -1747,9 +1741,7 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         if selection is None:
             return
         entry: SpeciesEntry | None = self._selected_entry(*selection)
-        if not isinstance(
-            entry, (DraftSecondary, DraftMineral, DraftExchange)
-        ):
+        if not isinstance(entry, (DraftSecondary, DraftExchange)):
             return
         rows: list[tuple[str, float]] = self._collect_stoich_rows()
         self._apply_stoich_rows(entry, rows)
@@ -1799,10 +1791,6 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                 entry,
                 molar_mass=self._molar_mass_spin.value(),
                 molar_volume=self._molar_volume_spin.value(),
-                eq_consts=tuple(
-                    spin.value()
-                    for spin in self._eq_spins[: len(entry.eq_consts)]
-                ),
             )
             self._draft = self._draft.upsert_mineral(mineral)
         else:
@@ -2184,13 +2172,16 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         dependence: Sequence[tuple[str, float]] = (),
         monod_terms: Sequence[tuple[str, float]] = (),
         inhib_terms: Sequence[tuple[str, float]] = (),
+        stoichiometry: Sequence[tuple[str, float]] = (),
+        eq_consts: Sequence[float] = (),
     ) -> None:
         """
         Upsert the mineral's single kinetics entry of `kind`.
 
         `upsert_tst` / `upsert_monod` each drop the other kind for
         the same mineral, so the upsert enforces V5 (exactly one
-        entry per mineral) on every edit.
+        entry per mineral) on every edit.  The entry's reaction
+        (stoichiometry and equation constants) travels with it.
         """
         if kind == "Monod":
             self._draft = self._draft.upsert_monod(
@@ -2200,11 +2191,20 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                     log10_k,
                     tuple(monod_terms),
                     tuple(inhib_terms),
+                    tuple(stoichiometry),
+                    tuple(eq_consts),
                 )
             )
         else:
             self._draft = self._draft.upsert_tst(
-                DraftTst(name, label, log10_k, tuple(dependence))
+                DraftTst(
+                    name,
+                    label,
+                    log10_k,
+                    tuple(dependence),
+                    tuple(stoichiometry),
+                    tuple(eq_consts),
+                )
             )
 
     def _seeded_kinetic(
@@ -2214,9 +2214,11 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         The database's kinetics reaction for (mineral, kind,
         label), or None.
 
-        Returns `(log10 k, dependence, monod terms, inhib terms)`
-        with the term pairs sorted by species key; only the list
-        matching `kind` is populated, the other two are empty.
+        Returns `(log10 k, dependence, monod terms, inhib terms,
+        stoichiometry, eq_consts)` with the term pairs sorted by
+        species key; only the list matching `kind` is populated,
+        the other two are empty.  The reaction's stoichiometry
+        seeds too — it lives on the kinetics entry.
         """
         if kind == "Monod":
             monod_map: dict[str, pt.MonodReaction] = (
@@ -2236,6 +2238,11 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                     (key, value)
                     for key, value in sorted(monod.inhib_terms.items())
                 ],
+                [
+                    (key, value)
+                    for key, value in sorted(monod.stoichiometry.items())
+                ],
+                list(monod.eq_consts),
             )
         tst_map: dict[str, pt.TstReaction] = (
             self._database.tst_reactions.get(name) or {}
@@ -2251,6 +2258,11 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
             ],
             [],
             [],
+            [
+                (key, value)
+                for key, value in sorted(tst.stoichiometry.items())
+            ],
+            list(tst.eq_consts),
         )
 
     def _on_kinetics_type_changed(
@@ -2261,11 +2273,12 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
 
         The entry is re-created as the new kind: a database
         reaction for (mineral, new kind, the entry's current
-        label) seeds log10 k and the terms; without one, log10 k
-        is kept and the terms start empty (the old kind's terms do
-        not translate across).  The label field's shape depends on
-        the kind (which labels the database offers), so the whole
-        row rebuilds.
+        label) seeds log10 k, the terms, and the reaction;
+        without one, log10 k and the reaction (stoichiometry and
+        equation constants) are kept and the terms start empty
+        (the old kind's terms do not translate across).  The label
+        field's shape depends on the kind (which labels the
+        database offers), so the whole row rebuilds.
         """
         if self._rebuilding or name not in self._kinetics_type:
             return
@@ -2273,11 +2286,19 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         entry: DraftTst | DraftMonod | None = self._kinetics_entry(name)
         label: str = entry.label if entry is not None else ""
         log10_k: float = entry.log10_k if entry is not None else 0.0
+        stoichiometry: Sequence[tuple[str, float]] = (
+            entry.stoichiometry if entry is not None else ()
+        )
+        eq_consts: Sequence[float] = (
+            entry.eq_consts if entry is not None else ()
+        )
         seeded: SeededKinetic | None = self._seeded_kinetic(
             name, kind, label
         )
         if seeded is not None:
             log10_k = seeded[0]
+            stoichiometry = seeded[4]
+            eq_consts = seeded[5]
         self._upsert_kinetics(
             name,
             kind,
@@ -2286,6 +2307,8 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
             dependence=seeded[1] if seeded is not None else (),
             monod_terms=seeded[2] if seeded is not None else (),
             inhib_terms=seeded[3] if seeded is not None else (),
+            stoichiometry=stoichiometry,
+            eq_consts=eq_consts,
         )
         self._dirty = True
         self._rebuild_kinetics_rows()
@@ -2329,12 +2352,20 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                 dependence=seeded[1],
                 monod_terms=seeded[2],
                 inhib_terms=seeded[3],
+                stoichiometry=seeded[4],
+                eq_consts=seeded[5],
             )
             self._dirty = True
             self._rebuild_kinetics_rows()
             self._refresh_validation()
             return
         log10_k: float = entry.log10_k if entry is not None else 0.0
+        stoichiometry: Sequence[tuple[str, float]] = (
+            entry.stoichiometry if entry is not None else ()
+        )
+        eq_consts: Sequence[float] = (
+            entry.eq_consts if entry is not None else ()
+        )
         if entry is None:
             self._upsert_kinetics(name, kind, label, log10_k)
         elif isinstance(entry, DraftTst):
@@ -2344,6 +2375,8 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                 label,
                 log10_k,
                 dependence=list(entry.dependence),
+                stoichiometry=stoichiometry,
+                eq_consts=eq_consts,
             )
         else:
             self._upsert_kinetics(
@@ -2353,6 +2386,8 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                 log10_k,
                 monod_terms=list(entry.monod_terms),
                 inhib_terms=list(entry.inhib_terms),
+                stoichiometry=stoichiometry,
+                eq_consts=eq_consts,
             )
         self._dirty = True
         self._refresh_validation()
@@ -2364,15 +2399,21 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         The mineral's log10 k changed.
 
         The entry (or a bare one, if the mineral has none yet) is
-        re-upserted with the new constant, its label and terms
-        intact.  The row is deliberately not rebuilt — a spin box
-        mid-typing must not be re-rendered under the user.
+        re-upserted with the new constant, its label, terms, and
+        reaction intact.  The row is deliberately not rebuilt — a
+        spin box mid-typing must not be re-rendered under the user.
         """
         if self._rebuilding or name not in self._kinetics_type:
             return
         entry: DraftTst | DraftMonod | None = self._kinetics_entry(name)
         kind: str = self._kinetics_type[name].currentText()
         label: str = entry.label if entry is not None else ""
+        stoichiometry: Sequence[tuple[str, float]] = (
+            entry.stoichiometry if entry is not None else ()
+        )
+        eq_consts: Sequence[float] = (
+            entry.eq_consts if entry is not None else ()
+        )
         if entry is None:
             self._upsert_kinetics(name, kind, label, k_spin.value())
         elif isinstance(entry, DraftTst):
@@ -2382,6 +2423,8 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                 label,
                 k_spin.value(),
                 dependence=list(entry.dependence),
+                stoichiometry=stoichiometry,
+                eq_consts=eq_consts,
             )
         else:
             self._upsert_kinetics(
@@ -2391,6 +2434,8 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
                 k_spin.value(),
                 monod_terms=list(entry.monod_terms),
                 inhib_terms=list(entry.inhib_terms),
+                stoichiometry=stoichiometry,
+                eq_consts=eq_consts,
             )
         self._dirty = True
         self._refresh_validation()
@@ -2412,6 +2457,12 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
         kind: str = self._kinetics_type[name].currentText()
         label: str = entry.label if entry is not None else ""
         log10_k: float = entry.log10_k if entry is not None else 0.0
+        stoichiometry: Sequence[tuple[str, float]] = (
+            entry.stoichiometry if entry is not None else ()
+        )
+        eq_consts: Sequence[float] = (
+            entry.eq_consts if entry is not None else ()
+        )
         dependence: list[tuple[str, float]] = []
         monod_terms: list[tuple[str, float]] = []
         inhib_terms: list[tuple[str, float]] = []
@@ -2441,6 +2492,8 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
             dependence=dependence,
             monod_terms=monod_terms,
             inhib_terms=inhib_terms,
+            stoichiometry=stoichiometry,
+            eq_consts=eq_consts,
         )
         self._dirty = True
         self._refresh_validation()
@@ -2551,7 +2604,7 @@ class NetworkEditorDialog(QDialog):  # type: ignore[misc]
             )
         elif section == "mineral":
             self._draft = self._draft.upsert_mineral(
-                DraftMineral(name, 0.0, (), (0.0, 0.0), 0.0)
+                DraftMineral(name, 0.0, 0.0)
             )
             self._draft = self._draft.upsert_tst(
                 DraftTst(name, "", 0.0, ())

@@ -155,10 +155,7 @@ def test_secondary_species_repr(db: ChemicalDatabase) -> None:
 def test_mineral_species_repr(db: ChemicalDatabase) -> None:
     soc = db.get_mineral_species(["SOC(s)"])[0]
     assert repr(soc) == (
-        "MineralSpecies(name=SOC(s),molar_mass=180,"
-        "stoichiometry={'CO2(aq)': 0.6, 'DOC': 0.55, 'SOC(s)': -1},"
-        "eq_consts=[-3.0, -3.0, -3.0, -3.0, -3.0, -3.0, -3.0, -3.0],"
-        "molar_volume=115.48)"
+        "MineralSpecies(name=SOC(s),molar_mass=180,molar_volume=115.48)"
     )
 
 
@@ -174,15 +171,26 @@ def test_tst_reaction_repr_from_database(db: ChemicalDatabase) -> None:
     gypsum = db.tst_reactions["Gypsum"]["default"]
     assert repr(gypsum) == (
         "TstReaction(mineral_name=Gypsum,label=default,rate_constant=-6,"
-        "dependence={})"
+        "dependence={},"
+        "stoichiometry={'Ca++': 1, 'Gypsum': -1, 'H2O': 2, 'SO4--': 1},"
+        "eq_consts=[-4.5331, -4.4823, -4.6094, -4.9035, -5.4299, -6.1266, "
+        "-7.0386, -8.3003])"
     )
 
 
 def test_tst_reaction_repr_constructed() -> None:
-    rxn = TstReaction("Calcite(s)", "default", -3.5, {"H+": 1.0, "Ca++": 0.5})
+    rxn = TstReaction(
+        "Calcite(s)",
+        "default",
+        -3.5,
+        {"H+": 1.0, "Ca++": 0.5},
+        {"H+": 1.0, "Ca++": 0.5},
+        [],
+    )
     assert repr(rxn) == (
         "TstReaction(mineral_name=Calcite(s),label=default,rate_constant=-3.5,"
-        "dependence={'Ca++': 0.5, 'H+': 1})"
+        "dependence={'Ca++': 0.5, 'H+': 1},"
+        "stoichiometry={'Ca++': 0.5, 'H+': 1},eq_consts=[])"
     )
 
 
@@ -190,17 +198,26 @@ def test_monod_reaction_repr_from_database(db: ChemicalDatabase) -> None:
     soc = db.monod_reactions["SOC(s)"]["test"]
     assert repr(soc) == (
         "MonodReaction(mineral_name=SOC(s),label=test,rate_constant=-10,"
-        "monod_terms={'SOC(s)': 0.000006},inhib_terms={})"
+        "monod_terms={'SOC(s)': 0.000006},inhib_terms={},"
+        "stoichiometry={'CO2(aq)': 0.6, 'DOC': 0.55, 'SOC(s)': -1},"
+        "eq_consts=[-3.0, -3.0, -3.0, -3.0, -3.0, -3.0, -3.0, -3.0])"
     )
 
 
 def test_monod_reaction_repr_constructed() -> None:
     rxn = MonodReaction(
-        "SOC(s)", "test", -4.0, {"DOC": 2.0}, {"Ca++": 0.25}
+        "SOC(s)",
+        "test",
+        -4.0,
+        {"DOC": 2.0},
+        {"Ca++": 0.25},
+        {},
+        [],
     )
     assert repr(rxn) == (
         "MonodReaction(mineral_name=SOC(s),label=test,rate_constant=-4,"
-        "monod_terms={'DOC': 2},inhib_terms={'Ca++': 0.25})"
+        "monod_terms={'DOC': 2},inhib_terms={'Ca++': 0.25},"
+        "stoichiometry={},eq_consts=[])"
     )
 
 

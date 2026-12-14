@@ -241,95 +241,40 @@ pub struct MineralSpecies {
     #[pyo3(get)]
     pub molar_mass: f64,
     #[pyo3(get)]
-    pub stoichiometry: HashMap<String, f64>,
-    #[pyo3(get)]
-    pub eq_consts: Vec<f64>,
-    #[pyo3(get)]
     pub molar_volume: f64,
 }
 
 #[pymethods]
 impl MineralSpecies {
     #[new]
-    pub fn new(
-        name: String,
-        molar_mass: f64,
-        stoichiometry: HashMap<String, f64>,
-        eq_consts: Vec<f64>,
-        molar_volume: f64,
-    ) -> Self {
+    pub fn new(name: String, molar_mass: f64, molar_volume: f64) -> Self {
         Self {
             name,
             molar_mass,
-            stoichiometry,
-            eq_consts,
             molar_volume,
         }
     }
 
     pub fn __repr__(&self) -> String {
         format!(
-            "MineralSpecies(name={},molar_mass={},stoichiometry={},eq_consts={:?},molar_volume={})",
-            self.name,
-            self.molar_mass,
-            format_string_map(&self.stoichiometry),
-            self.eq_consts,
-            self.molar_volume
+            "MineralSpecies(name={},molar_mass={},molar_volume={})",
+            self.name, self.molar_mass, self.molar_volume
         )
     }
 
-    pub fn __getstate__(
-        &self,
-    ) -> (
-        String,
-        f64,
-        std::collections::HashMap<String, f64>,
-        Vec<f64>,
-        f64,
-    ) {
-        (
-            self.name.clone(),
-            self.molar_mass,
-            self.stoichiometry.clone(),
-            self.eq_consts.clone(),
-            self.molar_volume,
-        )
+    pub fn __getstate__(&self) -> (String, f64, f64) {
+        (self.name.clone(), self.molar_mass, self.molar_volume)
     }
 
-    pub fn __setstate__(
-        &mut self,
-        state: (
-            String,
-            f64,
-            std::collections::HashMap<String, f64>,
-            Vec<f64>,
-            f64,
-        ),
-    ) {
-        let (name, molar_mass, stoichiometry, eq_consts, molar_volume) = state;
+    pub fn __setstate__(&mut self, state: (String, f64, f64)) {
+        let (name, molar_mass, molar_volume) = state;
         self.name = name;
         self.molar_mass = molar_mass;
-        self.stoichiometry = stoichiometry;
-        self.eq_consts = eq_consts;
         self.molar_volume = molar_volume;
     }
 
-    pub fn __getnewargs__(
-        &self,
-    ) -> (
-        String,
-        f64,
-        std::collections::HashMap<String, f64>,
-        Vec<f64>,
-        f64,
-    ) {
-        (
-            self.name.clone(),
-            self.molar_mass,
-            self.stoichiometry.clone(),
-            self.eq_consts.clone(),
-            self.molar_volume,
-        )
+    pub fn __getnewargs__(&self) -> (String, f64, f64) {
+        (self.name.clone(), self.molar_mass, self.molar_volume)
     }
 }
 
@@ -349,6 +294,10 @@ pub struct TstReaction {
     pub rate_constant: f64, // Base-10 logarithm of the rate constant at 25 C
     #[pyo3(get)]
     pub dependence: HashMap<String, f64>,
+    #[pyo3(get)]
+    pub stoichiometry: HashMap<String, f64>,
+    #[pyo3(get)]
+    pub eq_consts: Vec<f64>,
 }
 
 #[pymethods]
@@ -359,51 +308,88 @@ impl TstReaction {
         label: String,
         rate_constant: f64, // Base-10 logarithm of the rate constant at 25 C
         dependence: HashMap<String, f64>,
+        stoichiometry: HashMap<String, f64>,
+        eq_consts: Vec<f64>,
     ) -> Self {
         Self {
             mineral_name,
             label,
             rate_constant,
             dependence,
+            stoichiometry,
+            eq_consts,
         }
     }
 
     pub fn __repr__(&self) -> String {
         format!(
-            "TstReaction(mineral_name={},label={},rate_constant={},dependence={})",
+            "TstReaction(mineral_name={},label={},rate_constant={},dependence={},stoichiometry={},eq_consts={:?})",
             self.mineral_name,
             self.label,
             self.rate_constant,
-            format_string_map(&self.dependence)
+            format_string_map(&self.dependence),
+            format_string_map(&self.stoichiometry),
+            self.eq_consts
         )
     }
 
-    pub fn __getstate__(&self) -> (String, String, f64, std::collections::HashMap<String, f64>) {
+    pub fn __getstate__(
+        &self,
+    ) -> (
+        String,
+        String,
+        f64,
+        std::collections::HashMap<String, f64>,
+        std::collections::HashMap<String, f64>,
+        Vec<f64>,
+    ) {
         (
             self.mineral_name.clone(),
             self.label.clone(),
             self.rate_constant,
             self.dependence.clone(),
+            self.stoichiometry.clone(),
+            self.eq_consts.clone(),
         )
     }
 
     pub fn __setstate__(
         &mut self,
-        state: (String, String, f64, std::collections::HashMap<String, f64>),
+        state: (
+            String,
+            String,
+            f64,
+            std::collections::HashMap<String, f64>,
+            std::collections::HashMap<String, f64>,
+            Vec<f64>,
+        ),
     ) {
-        let (mineral_name, label, rate_constant, dependence) = state;
+        let (mineral_name, label, rate_constant, dependence, stoichiometry, eq_consts) = state;
         self.mineral_name = mineral_name;
         self.label = label;
         self.rate_constant = rate_constant;
         self.dependence = dependence;
+        self.stoichiometry = stoichiometry;
+        self.eq_consts = eq_consts;
     }
 
-    pub fn __getnewargs__(&self) -> (String, String, f64, std::collections::HashMap<String, f64>) {
+    pub fn __getnewargs__(
+        &self,
+    ) -> (
+        String,
+        String,
+        f64,
+        std::collections::HashMap<String, f64>,
+        std::collections::HashMap<String, f64>,
+        Vec<f64>,
+    ) {
         (
             self.mineral_name.clone(),
             self.label.clone(),
             self.rate_constant,
             self.dependence.clone(),
+            self.stoichiometry.clone(),
+            self.eq_consts.clone(),
         )
     }
 }
@@ -421,6 +407,10 @@ pub struct MonodReaction {
     pub monod_terms: HashMap<String, f64>,
     #[pyo3(get)]
     pub inhib_terms: HashMap<String, f64>,
+    #[pyo3(get)]
+    pub stoichiometry: HashMap<String, f64>,
+    #[pyo3(get)]
+    pub eq_consts: Vec<f64>,
 }
 
 #[pymethods]
@@ -432,6 +422,8 @@ impl MonodReaction {
         rate_constant: f64, // Base-10 logarithm of the rate constant at 25 C
         monod_terms: HashMap<String, f64>,
         inhib_terms: HashMap<String, f64>,
+        stoichiometry: HashMap<String, f64>,
+        eq_consts: Vec<f64>,
     ) -> Self {
         Self {
             mineral_name,
@@ -439,17 +431,21 @@ impl MonodReaction {
             rate_constant,
             monod_terms,
             inhib_terms,
+            stoichiometry,
+            eq_consts,
         }
     }
 
     pub fn __repr__(&self) -> String {
         format!(
-            "MonodReaction(mineral_name={},label={},rate_constant={},monod_terms={},inhib_terms={})",
+            "MonodReaction(mineral_name={},label={},rate_constant={},monod_terms={},inhib_terms={},stoichiometry={},eq_consts={:?})",
             self.mineral_name,
             self.label,
             self.rate_constant,
             format_string_map(&self.monod_terms),
-            format_string_map(&self.inhib_terms)
+            format_string_map(&self.inhib_terms),
+            format_string_map(&self.stoichiometry),
+            self.eq_consts
         )
     }
 
@@ -461,6 +457,8 @@ impl MonodReaction {
         f64,
         std::collections::HashMap<String, f64>,
         std::collections::HashMap<String, f64>,
+        std::collections::HashMap<String, f64>,
+        Vec<f64>,
     ) {
         (
             self.mineral_name.clone(),
@@ -468,6 +466,8 @@ impl MonodReaction {
             self.rate_constant,
             self.monod_terms.clone(),
             self.inhib_terms.clone(),
+            self.stoichiometry.clone(),
+            self.eq_consts.clone(),
         )
     }
 
@@ -479,14 +479,26 @@ impl MonodReaction {
             f64,
             std::collections::HashMap<String, f64>,
             std::collections::HashMap<String, f64>,
+            std::collections::HashMap<String, f64>,
+            Vec<f64>,
         ),
     ) {
-        let (mineral_name, label, rate_constant, monod_terms, inhib_terms) = state;
+        let (
+            mineral_name,
+            label,
+            rate_constant,
+            monod_terms,
+            inhib_terms,
+            stoichiometry,
+            eq_consts,
+        ) = state;
         self.mineral_name = mineral_name;
         self.label = label;
         self.rate_constant = rate_constant;
         self.monod_terms = monod_terms;
         self.inhib_terms = inhib_terms;
+        self.stoichiometry = stoichiometry;
+        self.eq_consts = eq_consts;
     }
 
     pub fn __getnewargs__(
@@ -497,6 +509,8 @@ impl MonodReaction {
         f64,
         std::collections::HashMap<String, f64>,
         std::collections::HashMap<String, f64>,
+        std::collections::HashMap<String, f64>,
+        Vec<f64>,
     ) {
         (
             self.mineral_name.clone(),
@@ -504,6 +518,8 @@ impl MonodReaction {
             self.rate_constant,
             self.monod_terms.clone(),
             self.inhib_terms.clone(),
+            self.stoichiometry.clone(),
+            self.eq_consts.clone(),
         )
     }
 }
@@ -812,7 +828,7 @@ impl ChemicalDatabase {
             if lbls.contains_key(&label) {
                 let kin_rxn = lbls.get(&label).unwrap().clone();
 
-                return Ok(("tst".to_string(), MineralKineticReaction::Monod(kin_rxn)));
+                return Ok(("monod".to_string(), MineralKineticReaction::Monod(kin_rxn)));
             } else {
                 let msg: String = format!(
                     "Mineral '{}' has no reaction labeled '{}'",

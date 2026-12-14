@@ -10,9 +10,9 @@ Two layouts are offered:
 * *wide* -- one row per entry (species or reaction), scalar attributes as
   columns.  The variable-length ``eq_consts`` vector (8 entries in the
   default database) is kept as a list-valued column.  ``log10_k_eq`` is a
-  convenience column: for exchange reactions it is the stored constant, and
-  for secondary / mineral species it is ``eq_consts[1]``, the value the
-  speciation solve actually consumes.
+  convenience column: for exchange reactions it is the stored constant,
+  and for secondary species and the kinetic reactions it is
+  ``eq_consts[1]``, the value the speciation solve actually consumes.
 * *long* -- one row per ``(entry, component)`` stoichiometry pair, which
   keeps the variable-length stoichiometry dictionaries rectangular and makes
   questions like "which species contain uranium?" a single filter.
@@ -172,30 +172,57 @@ def mineral_species_df(db: ChemicalDatabase) -> pd.DataFrame:
 
     Returns:
         One row per mineral, sorted by name, with the mineral name as the
-        index and the columns ``molar_mass``, ``molar_volume``,
-        ``log10_k_eq`` and ``eq_consts``.  ``log10_k_eq`` is ``eq_consts[1]``
-        (the value consumed by the speciation solve); ``eq_consts`` is kept
-        as a list-valued column because its remaining entries have no
-        documented per-component meaning.
+        index and the columns ``molar_mass`` and ``molar_volume``.
+        Minerals carry no stoichiometry or equilibrium constants
+        themselves; those live on the kinetic reactions (see
+        ``tst_reactions_df`` / ``monod_reactions_df`` and
+        ``mineral_stoich_df``).
     """
     species: list[MineralSpecies] = db.get_mineral_species(
         db.get_mineral_species_names()
     )
-    eq_consts: list[list[float]] = [s.eq_consts for s in species]
     return pd.DataFrame(
         {
             "molar_mass": [s.molar_mass for s in species],
             "molar_volume": [s.molar_volume for s in species],
-            "log10_k_eq": [log10_k(c) for c in eq_consts],
-            "eq_consts": eq_consts,
         },
         index=pd.Index([s.name for s in species], name="name"),
     )
 
 
+def _first_kinetic_stoichiometry(
+    db: ChemicalDatabase, mineral_name: str
+) -> dict[str, float]:
+    """
+    Return the stoichiometry of a mineral's kinetic reactions.
+
+    The TST entry wins when a mineral has both TST and Monod entries —
+    the same choice the reaction network makes.  All labeled entries of
+    one mineral share the same stoichiometry, so the first entry is
+    representative.
+
+    Args:
+        db:
+            The chemical database to read.
+
+        mineral_name:
+            Name of a mineral with at least one kinetic entry.
+
+    Returns:
+        The stoichiometry mapping of the mineral's kinetic reaction.
+    """
+    if mineral_name in db.tst_reactions:
+        return next(iter(db.tst_reactions[mineral_name].values())).stoichiometry
+    return next(iter(db.monod_reactions[mineral_name].values())).stoichiometry
+
+
 def mineral_stoich_df(db: ChemicalDatabase) -> pd.DataFrame:
     """
     Build a long dataframe of the mineral stoichiometries.
+
+    Stoichiometry lives on the kinetic reactions, so only minerals with
+    kinetic entries contribute rows; minerals without kinetics carry no
+    stoichiometry anywhere.
 
     Args:
         db:
@@ -206,12 +233,14 @@ def mineral_stoich_df(db: ChemicalDatabase) -> pd.DataFrame:
         mineral then component, with the columns ``mineral``, ``component``
         and ``stoich``.
     """
-    species: list[MineralSpecies] = db.get_mineral_species(
-        db.get_mineral_species_names()
-    )
-    return pd.DataFrame(
-        stoich_rows(species), columns=["mineral", "component", "stoich"]
-    )
+    rows: list[tuple[str, str, float]] = [
+        (mineral_name, component, coefficient)
+        for mineral_name in sorted(set(db.tst_reactions) | set(db.monod_reactions))
+        for component, coefficient in sorted(
+            _first_kinetic_stoichiometry(db, mineral_name).items()
+        )
+    ]
+    return pd.DataFrame(rows, columns=["mineral", "component", "stoich"])
 
 
 def exchange_reactions_df(db: ChemicalDatabase) -> pd.DataFrame:
@@ -275,10 +304,13 @@ def tst_reactions_df(db: ChemicalDatabase) -> pd.DataFrame:
 
     Returns:
         One row per (mineral, label), indexed by the multi-index
-        ``(mineral_name, label)`` in sorted order, with the column
-        ``rate_constant`` plus one column per dependent species.
+        ``(mineral_name, label)`` in sorted order, with the columns
+        ``rate_constant``, ``log10_k_eq`` plus one column per dependent
+        species.  ``log10_k_eq`` is ``eq_consts[1]`` (the value the
+        kinetics actually consumes), NaN for entries whose constant
+        vector is too short to hold it.
     """
-    fixed_columns = ["mineral_name", "label", "rate_constant"]
+    fixed_columns = ["mineral_name", "label", "rate_constant", "log10_k_eq"]
     rows: list[dict[str, float | str]] = []
     for mineral_name in db.get_tst_mineral_names():
         for label, reaction in sorted(db.tst_reactions[mineral_name].items()):
@@ -286,6 +318,7 @@ def tst_reactions_df(db: ChemicalDatabase) -> pd.DataFrame:
                 "mineral_name": mineral_name,
                 "label": label,
                 "rate_constant": reaction.rate_constant,
+                "log10_k_eq": log10_k(reaction.eq_consts),
             }
             row.update(reaction.dependence)
             rows.append(row)
@@ -309,11 +342,14 @@ def monod_reactions_df(db: ChemicalDatabase) -> pd.DataFrame:
 
     Returns:
         One row per (mineral, label), indexed by the multi-index
-        ``(mineral_name, label)`` in sorted order, with the column
-        ``rate_constant`` plus ``monod_<species>`` and ``inhib_<species>``
-        columns for the union of the term species.
+        ``(mineral_name, label)`` in sorted order, with the columns
+        ``rate_constant``, ``log10_k_eq`` plus ``monod_<species>`` and
+        ``inhib_<species>`` columns for the union of the term species.
+        ``log10_k_eq`` is ``eq_consts[1]`` (the value the kinetics
+        actually consumes), NaN for entries whose constant vector is too
+        short to hold it.
     """
-    fixed_columns = ["mineral_name", "label", "rate_constant"]
+    fixed_columns = ["mineral_name", "label", "rate_constant", "log10_k_eq"]
     rows: list[dict[str, float | str]] = []
     for mineral_name in db.get_monod_mineral_names():
         for label, reaction in sorted(db.monod_reactions[mineral_name].items()):
@@ -321,6 +357,7 @@ def monod_reactions_df(db: ChemicalDatabase) -> pd.DataFrame:
                 "mineral_name": mineral_name,
                 "label": label,
                 "rate_constant": reaction.rate_constant,
+                "log10_k_eq": log10_k(reaction.eq_consts),
             }
             row.update({f"monod_{key}": value for key, value in reaction.monod_terms.items()})
             row.update({f"inhib_{key}": value for key, value in reaction.inhib_terms.items()})
@@ -354,10 +391,7 @@ def all_species_df(db: ChemicalDatabase) -> pd.DataFrame:
         .reset_index()
         .assign(kind="secondary")
         .drop(columns=["eq_consts"]),
-        mineral_species_df(db)
-        .reset_index()
-        .assign(kind="mineral")
-        .drop(columns=["eq_consts"]),
+        mineral_species_df(db).reset_index().assign(kind="mineral"),
         exchange_reactions_df(db).reset_index().assign(kind="exchange"),
     ]
     columns = [
