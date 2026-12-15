@@ -818,6 +818,38 @@ impl EquilibriumParameters {
             .to_pyarray(py)
     }
 
+    /// Native Levenberg-Marquardt re-solve of the speciation free-variable
+    /// system: the conserved totals `c_tot = total_mat . chms` are computed
+    /// once here, and the free variables are driven to a root of
+    /// `residual_rust` (the same residual and analytic Jacobian the Rust
+    /// Newton solve uses).
+    ///
+    /// Exposed for the LM backup tier in
+    /// `ReactiveTransportModel.step_rt_model`, which re-solves the system
+    /// the Newton solve failed to converge.
+    ///
+    /// # Returns
+    ///
+    /// `(x, summary)`: the solver's final free variables and diagnostic
+    /// text describing how the solver terminated. Termination is
+    /// informational; acceptance is decided by the caller from the
+    /// residual at `x`.
+    #[pyo3(signature = (chms, x0))]
+    pub fn lm_backup_solve<'py>(
+        &self,
+        py: Python<'py>,
+        chms: PyReadonlyArray1<f64>,
+        x0: PyReadonlyArray1<f64>,
+    ) -> (Bound<'py, PyArray1<f64>>, String) {
+        let c_tot: Array1<f64> = self.totals_rust(&chms.to_owned_array());
+        let res = crate::lm_solver::solve_speciation(
+            &|x_free: &Array1<f64>| self.residual_rust(x_free, &c_tot),
+            &|x_free: &Array1<f64>| self.jacobian_residual_rust(x_free),
+            &x0.to_owned_array(),
+        );
+        (res.x.to_pyarray(py), res.summary)
+    }
+
     /// Solve the speciation free variables `x_free` for the supplied
     /// concentrations `chms` from an explicit warm start `initial_x`, using
     /// the same bounded Newton solve the internal zone step uses, and

@@ -581,3 +581,43 @@ def test_run_zone_steps_resume_validation(zone: RtZone) -> None:
     assert failure is not None
     assert isinstance(failure[1], ValueError)
     assert "shape" in str(failure[1])
+
+
+# ===================== Native LM backup entry points ===================== #
+
+
+def test_rust_lm_entry_converges_solvable_system(zone: RtZone) -> None:
+    """The native LM entry point drives the fused aqueous residual to a
+    root of this well-behaved system: the returned vector sits under the
+    backup residual bar, and the summary is non-empty diagnostic text."""
+    n_aq: int = zone.network.num_aqueous_species
+    d: RtForcing = forcing(np.zeros(len(C0)))
+    x_sol: NDArray[np.float64] = np.asarray(zone.solve_rt_step(C0, d, DT_DAYS))[:n_aq]
+    x, summary = zone.lm_backup_solve(C0, d, DT_DAYS, x_sol.copy())
+    assert x.shape == (n_aq,)
+    assert np.all(np.isfinite(x))
+    f: NDArray[np.float64] = zone.residual_function(
+        C0, np.concatenate([x, C0[n_aq:]]), d, DT_DAYS
+    )[:n_aq]
+    assert float(np.max(np.abs(f))) <= LM_BACKUP_RESIDUAL_MAX
+    assert summary
+
+
+def test_rust_lm_entry_speciation_converges(zone: RtZone) -> None:
+    """The native LM speciation entry point converges on the same free
+    variable root the zone's internal solve found."""
+    d: RtForcing = forcing(np.zeros(len(C0)))
+    n_free: int = zone.eq.get_stoich_null_space().shape[1]
+    c_after_rt: NDArray[np.float64] = np.asarray(zone.solve_rt_step(C0, d, DT_DAYS))
+    x_root: NDArray[np.float64] = np.asarray(
+        zone.eq.speciation_x_free_solve(c_after_rt, np.zeros(n_free))
+    )
+    x, summary = zone.eq.lm_backup_solve(c_after_rt, x_root.copy())
+    # LM's own stopping tolerances are looser than the internal Newton
+    # solve's 1e-6 target bar, so agreement is asserted loosely; the
+    # production acceptance criterion is the residual bar, not the
+    # distance to a reference root.
+    assert np.allclose(x, x_root, atol=1e-2)
+    f: NDArray[np.float64] = zone.eq.speciation_residual(c_after_rt, x)
+    assert float(np.max(np.abs(f))) <= LM_BACKUP_RESIDUAL_MAX
+    assert summary

@@ -886,6 +886,56 @@ impl RtZone {
             .to_pyarray(py)
     }
 
+    /// Native Levenberg-Marquardt re-solve of the fused aqueous block of
+    /// the kinetic step residual: the mineral (non-aqueous) entries stay
+    /// frozen at their initial values in `c_0`, and only the aqueous
+    /// variables `x0` are driven to a root.
+    ///
+    /// Exposed for the LM backup tier in
+    /// `ReactiveTransportModel.step_rt_model`, which re-solves the same
+    /// system the Rust Newton solve failed to converge.
+    ///
+    /// # Returns
+    ///
+    /// `(x, summary)`: the solver's final aqueous iterate and diagnostic
+    /// text describing how the solver terminated. Termination is
+    /// informational; acceptance is decided by the caller from the
+    /// residual at `x`.
+    #[pyo3(signature = (c_0, d, dt_days, x0))]
+    pub fn lm_backup_solve<'py>(
+        &self,
+        py: Python<'py>,
+        c_0: PyReadonlyArray1<f64>,
+        d: &RtForcing,
+        dt_days: f64,
+        x0: PyReadonlyArray1<f64>,
+    ) -> (Bound<'py, PyArray1<f64>>, String) {
+        let c_0_arr: Array1<f64> = c_0.to_owned_array();
+        let n_aq: usize = self.network.num_aqueous_species();
+        let res = crate::lm_solver::solve_kinetic_fused(
+            &|x_aq: &Array1<f64>| {
+                let mut x_full = Array1::zeros(c_0_arr.len());
+                x_full.slice_mut(s![..n_aq]).assign(x_aq);
+                let tail = c_0_arr.slice(s![n_aq..]);
+                x_full.slice_mut(s![n_aq..]).assign(&tail);
+                self.residual_function_rust(&c_0_arr, &x_full, d, dt_days)
+                    .slice(s![..n_aq])
+                    .to_owned()
+            },
+            &|x_aq: &Array1<f64>| {
+                let mut x_full = Array1::zeros(c_0_arr.len());
+                x_full.slice_mut(s![..n_aq]).assign(x_aq);
+                let tail = c_0_arr.slice(s![n_aq..]);
+                x_full.slice_mut(s![n_aq..]).assign(&tail);
+                self.jacobian_residual_function_rust(&c_0_arr, &x_full, d, dt_days)
+                    .slice(s![..n_aq, ..n_aq])
+                    .to_owned()
+            },
+            &x0.to_owned_array(),
+        );
+        (res.x.to_pyarray(py), res.summary)
+    }
+
     #[pyo3(signature = (c_0, d, dt_days, verbose=false))]
     pub fn solve_rt_step<'py>(
         &self,
