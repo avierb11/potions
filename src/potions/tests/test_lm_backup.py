@@ -1,5 +1,5 @@
-"""Tests for the typed ``OptimizationError`` and the ``scipy.optimize.root``
-(method ``'lm'``) kinetic-solve backup path.
+"""Tests for the typed ``OptimizationError`` and the native Rust
+Levenberg-Marquardt kinetic-solve backup path.
 
 Covers:
 
@@ -10,9 +10,9 @@ Covers:
   post-reaction state identically to ``RtZone.step``;
 * ``lm_backup_step`` rescuing a zone whose kinetic solve failed and
   refusing to re-solve failures that are not the aqueous kinetic block
-  (dimension mismatch) or whose scipy-LM result does not meet the
+  (dimension mismatch) or whose LM backup result does not meet the
   acceptance checks (stalled above the residual bar, non-finite vector;
-  the ``success`` flag is diagnostic-only and never decides acceptance);
+  the solver's diagnostic summary never decides acceptance);
 * ``run_zone_steps`` resume semantics: the ``start`` /
   ``lat_mass_init`` / ``vert_mass_init`` parameters reproduce an
   uninterrupted sweep, and invalid resume requests fail with a
@@ -20,8 +20,6 @@ Covers:
 """
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -171,7 +169,7 @@ def test_nan_state_raises_typed_optimization_error(zone: RtZone) -> None:
     Two trigger classes: a NaN inside the aqueous block (the warm start
     itself is non-finite, so the recorded best iterate is non-finite too)
     and a NaN in the frozen mineral / exchange tail (the warm start stays
-    finite and can seed the scipy-LM backup, but the residual evaluation
+    finite and can seed the LM backup, but the residual evaluation
     is non-finite, so the solve still fails).
     """
     n_aq: int = zone.network.num_aqueous_species
@@ -311,7 +309,7 @@ def test_outgoing_mass_formula(zone: RtZone) -> None:
 # ===================== lm_backup_step ===================== #
 def test_lm_backup_rescues_converging_zone(zone: RtZone) -> None:
     """With a synthetic failed-solve error whose best iterate is a residual
-    root (a stall short of convergence), the scipy-LM backup re-solves the
+    root (a stall short of convergence), the LM backup re-solves the
     aqueous block, passes its acceptance checks, and the finalized step
     matches the internal solver's to solver tolerance."""
     n_aq: int = zone.network.num_aqueous_species
@@ -320,7 +318,7 @@ def test_lm_backup_rescues_converging_zone(zone: RtZone) -> None:
     reference = zone.step(C0, d, DT_DAYS)
     # The kinetic-solve solution stands in for Newton's best iterate: a
     # finite aqueous block at (near) a residual root, which is what the
-    # driver hands to the scipy-LM backup in a rescuable failure.
+    # driver hands to the LM backup in a rescuable failure.
     sol_aq: NDArray[np.float64] = np.asarray(zone.solve_rt_step(C0, d, DT_DAYS))[:n_aq]
     err = fake_optimization_error(best_x=list(sol_aq))
 
@@ -391,52 +389,51 @@ def test_lm_backup_refuses_dimension_mismatch(zone: RtZone) -> None:
 def test_lm_backup_rejects_failed_backup(
     zone: RtZone, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scipy-LM result that is non-finite, or that stalls above the
+    """A native-LM result that is non-finite, or that stalls above the
     residual bar, is not used as a step result: the backup returns
     ``None`` so the driver can stop the run with the original failure.
     The first stub below is rejected because its residual (1.0) sits
-    far above the bar, whatever its ``success`` flag; the second because
-    its vector is non-finite."""
+    far above the bar; the second because its vector is non-finite."""
     n_aq: int = zone.network.num_aqueous_species
     d = forcing(np.zeros(len(C0)))
     err = fake_optimization_error(best_x=list(C0[:n_aq]))
 
-    def not_converged(_func: object, _x0: NDArray[np.float64], **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            x=np.full(n_aq, 1.0), success=False, message="no convergence"
-        )
+    def stalled_above_bar(
+        _zone: object, _c0: object, _d: object, _dt: float, _x0: object
+    ) -> tuple[NDArray[np.float64], str]:
+        return np.full(n_aq, 1.0), "LM terminated: Stalled | objective = 1.0"
 
-    monkeypatch.setattr(reactive_transport_model, "root", not_converged)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_fused", stalled_above_bar)
     assert lm_backup_step(zone, C0, d, DT_DAYS, err, 0, False) is None
 
-    def nan_solution(_func: object, _x0: NDArray[np.float64], **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            x=np.full(n_aq, np.nan), success=True, message="converged"
-        )
+    def nan_solution(
+        _zone: object, _c0: object, _d: object, _dt: float, _x0: object
+    ) -> tuple[NDArray[np.float64], str]:
+        return np.full(n_aq, np.nan), "LM terminated: Diverging | objective = inf"
 
-    monkeypatch.setattr(reactive_transport_model, "root", nan_solution)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_fused", nan_solution)
     assert lm_backup_step(zone, C0, d, DT_DAYS, err, 0, False) is None
 
 
-def test_lm_backup_accepts_under_bar_result_regardless_of_success(
+def test_lm_backup_accepts_under_bar_result(
     zone: RtZone, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A scipy-LM result that is finite and at or under the residual bar is
-    accepted whatever ``success`` flag it reported (MINPACK lmdif can flag
-    a stationary point as not converged even at or under the bar),
-    mirroring the speciation backup's acceptance criterion: the flag is
-    diagnostic-only and the residual norm is the arbiter."""
+    """A native-LM result that is finite and at or under the residual bar
+    is accepted whatever diagnostic summary it reported (the Rust solver
+    can report a stall even at or under the bar), mirroring the
+    speciation backup's acceptance criterion: the residual norm is the
+    arbiter, the summary is diagnostic-only."""
     n_aq: int = zone.network.num_aqueous_species
     d = forcing(np.zeros(len(C0)))
     sol_aq: NDArray[np.float64] = np.asarray(zone.solve_rt_step(C0, d, DT_DAYS))[:n_aq]
     err = fake_optimization_error(best_x=[7.0] * n_aq)
 
     def stalled_at_bar(
-        _func: object, _x0: NDArray[np.float64], **_kwargs: object
-    ) -> SimpleNamespace:
-        return SimpleNamespace(x=sol_aq.copy(), success=False, message="xtol too small")
+        _zone: object, _c0: object, _d: object, _dt: float, _x0: object
+    ) -> tuple[NDArray[np.float64], str]:
+        return sol_aq.copy(), "LM terminated: Stalled | objective = 0.0"
 
-    monkeypatch.setattr(reactive_transport_model, "root", stalled_at_bar)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_fused", stalled_at_bar)
 
     rescued = lm_backup_step(zone, C0, d, DT_DAYS, err, 0, False)
 

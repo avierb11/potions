@@ -7,7 +7,6 @@ from collections.abc import Callable, Iterable, Sequence
 import numpy as np
 from numpy.typing import NDArray
 from pandas import DataFrame, DatetimeIndex, Series, TimedeltaIndex
-from scipy.optimize import root
 
 from potions.objective_functions import DEFAULT_OBJECTIVE_FUNCTIONS
 from potions.reactive_transport.kinetic_structures import PARAMETERS_PER_MINERAL
@@ -46,7 +45,7 @@ from .core import (
 from .hydro_model import SIM_Q_NAME, HydrologicalModel
 from .result_saving import is_save_enabled, save_rt_run
 
-# A successful scipy-LM backup must drive the step residual at least this far
+# A successful LM backup must drive the step residual at least this far
 # down before the backed-up solution is accepted (in absolute terms); a
 # backup that stalls above this is rejected and the run fails with the
 # original solver error.
@@ -56,14 +55,14 @@ LM_BACKUP_RESIDUAL_MAX: float = 1e-3
 # converge (that solver's own target bar is 1e-6) is still accepted, and the
 # model step proceeds, when the best residual reached is at most this
 # (in absolute terms) *and* the state it implies is physically valid; the
-# same bar decides an scipy-LM re-solve when the internal best falls short
+# same bar decides an LM re-solve when the internal best falls short
 # of it. A failure that stalls above this in both attempts, or lands on an
 # invalid state, is rejected and the run fails with the original solver
 # error. Symmetric with the kinetic backup's
 # ``LM_BACKUP_RESIDUAL_MAX``.
 SPECIATION_ACCEPT_RESIDUAL_MAX: float = 1e-3
 
-# Common shape of the two scipy-LM backup entry points: a failed-zone step
+# Common shape of the two LM backup entry points: a failed-zone step
 # (zone, start state, forcing, step length, typed solver error, step index,
 # verbosity) mapped to the rescued step, or ``None`` when the backup cannot
 # converge to an acceptable solution.
@@ -82,9 +81,10 @@ LmBackup = Callable[
 
 
 class SolverBackupWarning(UserWarning):
-    """Warning for a solver rescue (scipy-LM backup) that could not save a step.
+    """Warning for a solver rescue (Rust Levenberg-Marquardt backup) that
+    could not save a step.
 
-    Emitted by the scipy-LM backup entry points and by
+    Emitted by the LM backup entry points and by
     ``ReactiveTransportModel.step_rt_model`` when a step cannot be accepted
     and the run is about to stop. Each message names the zone, the step
     index, and the specific reason (residual, physical validity, or the
@@ -165,6 +165,81 @@ def validate_derived_species(
     return derived
 
 
+def _lm_solve_fused(
+    zone: RtZone,
+    c_0: NDArray[np.float64],
+    d_i: RtForcing,
+    dt_days: float,
+    x0: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], str]:
+    """Run the native Rust Levenberg-Marquardt solve of the fused aqueous
+    block, as a thin module-level wrapper around
+    ``RtZone.lm_backup_solve``.
+
+    Exists as a seam the backup driver's tests can monkeypatch; production
+    code should call the ``RtZone`` method directly.
+
+    Args:
+        zone:
+            The zone whose kinetic step is being re-solved.
+        c_0:
+            The full pre-reaction state vector (the mineral entries are
+            frozen inside the Rust solve).
+        d_i:
+            The forcing the zone was about to step with.
+        dt_days:
+            Time-step length in days.
+        x0:
+            The initial aqueous concentrations.
+
+    Returns:
+        The solver's final aqueous iterate and a diagnostic summary of how
+        it terminated. Termination is informational; acceptance is decided
+        by the caller from the residual at the returned vector.
+
+    Raises:
+        Exception:
+            A PyO3 exception propagates to the caller's try/except, which
+            treats it as a rejected candidate.
+    """
+    return zone.lm_backup_solve(c_0, d_i, dt_days, x0)
+
+
+def _lm_solve_speciation(
+    eq: EquilibriumParameters,
+    chms: NDArray[np.float64],
+    x0: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], str]:
+    """Run the native Rust Levenberg-Marquardt solve of the speciation
+    free-variable system, as a thin module-level wrapper around
+    ``EquilibriumParameters.lm_backup_solve``.
+
+    Exists as a seam the backup driver's tests can monkeypatch; production
+    code should call the ``EquilibriumParameters`` method directly.
+
+    Args:
+        eq:
+            The zone's equilibrium parameters (the conserved totals are
+            computed inside the Rust solve from ``chms``).
+        chms:
+            The post-reaction species concentrations the free variables
+            must re-equilibrate.
+        x0:
+            The initial free variables.
+
+    Returns:
+        The solver's final free variables and a diagnostic summary of how
+        it terminated. Termination is informational; acceptance is decided
+        by the caller from the residual at the returned vector.
+
+    Raises:
+        Exception:
+            A PyO3 exception propagates to the caller's try/except, which
+            treats it as a rejected candidate.
+    """
+    return eq.lm_backup_solve(chms, x0)
+
+
 def lm_backup_step(
     zone: RtZone,
     s_i: NDArray[np.float64],
@@ -174,14 +249,14 @@ def lm_backup_step(
     step_index: int,
     verbose: bool,
 ) -> RtStep | None:
-    """Rescue a failed zone step with a ``scipy.optimize.root`` re-solve.
+    """Rescue a failed zone step with a Rust Levenberg-Marquardt re-solve.
 
     The internal Rust Newton solve has already failed for this zone.
     This re-solves *only the aqueous block* of the step residual — the same
     system the Rust solver was driving, with the mineral (non-aqueous)
-    entries frozen at their initial values — using
-    ``scipy.optimize.root(method='lm')``, a Levenberg-Marquardt (MINPACK
-    lmdif) solver with a different convergence strategy, and finalizes the
+    entries frozen at their initial values — using the native
+    Levenberg-Marquardt solver (the ``levenberg-marquardt`` crate) with a
+    different convergence strategy, and finalizes the
     step through ``RtZone.step_with_solution``, the exact same post-solve
     path as a normal step.
 
@@ -201,10 +276,10 @@ def lm_backup_step(
     to *reach* the bar. This matters because the warm-start candidate is
     precisely the failed solver's best iterate — a point the solver itself
     proved finite and close. A solver *result* is accepted on the same
-    criterion — finite and at or under the bar — without consulting its
-    ``success`` flag: MINPACK lmdif reports non-zero-exit "failure" modes
-    (e.g. an xtol-triggered termination at a stationary point) that still
-    sit at or under the bar, so the flag is diagnostic-only.
+    criterion — finite and at or under the bar — without consulting the
+    solver's diagnostic summary: the solver can report a stalled
+    termination at a point that still sits at or under the bar, so the
+    summary is diagnostic-only.
 
     Args:
         zone:
@@ -235,7 +310,7 @@ def lm_backup_step(
     if c_0.shape[0] != n_spec or len(err.last_x) != n_aq:
         # Not the aqueous kinetic block that failed (e.g. a speciation solve,
         # or a state that does not match the network): there is no meaningful
-        # scipy-LM re-solve for it.
+        # LM re-solve for it.
         return None
 
     # The fused residual the Rust Newton solver minimizes: the full
@@ -268,47 +343,44 @@ def lm_backup_step(
             x_sol = x0
             if verbose:
                 print(
-                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                    f"  LM backup (zone '{zone.name}', step {step_index}): "
                     f"candidate {i} pre-accepted with max|f|={f0_max:.3e}"
                 )
             break
 
-        # A scipy exception (e.g. a MINPACK error on a degenerate system)
-        # is treated as a rejected candidate: the backup tier must return
-        # ``None`` rather than propagate — the behavior its predecessor
-        # tier had, and the driver relies on it.
+        # A solver exception (e.g. a non-finite residual blow-up inside the
+        # Rust solve) is treated as a rejected candidate: the backup tier
+        # must return ``None`` rather than propagate — the behavior its
+        # predecessor tier had, and the driver relies on it.
         try:
-            result = root(residual, x0, method="lm")
+            x_try, summary = _lm_solve_fused(zone, c_0, d_i, dt_days, x0)
         except Exception as solve_err:
             if verbose:
                 print(
-                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
-                    f"candidate {i} rejected (scipy raised "
+                    f"  LM backup (zone '{zone.name}', step {step_index}): "
+                    f"candidate {i} rejected (solver raised "
                     f"{type(solve_err).__name__}: {solve_err})"
                 )
             continue
-        x_try: NDArray[np.float64] = np.asarray(result.x, dtype=np.float64)
+        x_try = np.asarray(x_try, dtype=np.float64)
         f_try: NDArray[np.float64] = residual(x_try)
         f_max: float = float(np.max(np.abs(f_try))) if f_try.size else 0.0
-        # The acceptance decision never consults scipy's convergence flag
-        # ``result.success`` (lmdif can flag a stationary point as not
-        # converged even at or under the bar): finiteness and the residual
-        # norm are the arbiters, the same criterion as the pre-acceptance
-        # above and the one the speciation backup applies.
+        # The acceptance decision never consults the solver's diagnostic
+        # summary: finiteness and the residual norm are the arbiters, the
+        # same criterion as the pre-acceptance above and the one the
+        # speciation backup applies.
         if bool(np.all(np.isfinite(x_try))) and f_max <= LM_BACKUP_RESIDUAL_MAX:
             x_sol = x_try
             if verbose:
                 print(
-                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
-                    f"accepted with max|f|={f_max:.3e} "
-                    f"(success={result.success})"
+                    f"  LM backup (zone '{zone.name}', step {step_index}): "
+                    f"accepted with max|f|={f_max:.3e} ({summary})"
                 )
             break
         if verbose:
             print(
-                f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
-                f"candidate {i} rejected (success={result.success}, "
-                f"max|f|={f_max:.3e})"
+                f"  LM backup (zone '{zone.name}', step {step_index}): "
+                f"candidate {i} rejected ({summary}, max|f|={f_max:.3e})"
             )
 
     if x_sol is None:
@@ -328,7 +400,7 @@ def speciation_conc_valid(
     implies (``eq.conc_func``, i.e. ``10^(N x_free + b)``) are all finite
     and strictly positive. This is the same physical-validity gate the
     internal Rust speciation solve applies to the vector it accepts, and
-    the arbiter the scipy-LM backup mirrors: a root that satisfies the
+    the arbiter the LM backup mirrors: a root that satisfies the
     residual bar on a non-physical plateau (an absurd ``x_free`` magnitude
     whose concentrations under/overflow) is rejected.
 
@@ -354,7 +426,7 @@ def lm_backup_speciation(
     step_index: int,
     verbose: bool,
 ) -> RtStep | None:
-    """Rescue a failed speciation re-equilibration with an scipy-LM re-solve.
+    """Rescue a failed speciation re-equilibration with an LM re-solve.
 
     The zone's *kinetic* solve succeeded, but its speciation
     re-equilibration (the free-variable solve that restores chemical
@@ -365,9 +437,9 @@ def lm_backup_speciation(
     proceeds; see that constant for the rationale), and this re-solve is
     only spent when the internal best falls short of that bar. It
     re-solves the same free-variable system — residual
-    ``c_tot - A g(x_free)`` with the analytic Jacobian — using
-    ``scipy.optimize.root(method='lm')``, a Levenberg-Marquardt (MINPACK
-    lmdif) solver with a different convergence strategy, from the failed
+    ``c_tot - A g(x_free)`` with the analytic Jacobian — using the native
+    Levenberg-Marquardt solver (the ``levenberg-marquardt`` crate) with a
+    different convergence strategy, from the failed
     solver's best iterate, and finalizes the step through ``RtZone.step``
     with ``x_free_override``: the accepted vector is re-gated on the same
     physical-validity check and the zone's warm-start cache is updated,
@@ -385,8 +457,8 @@ def lm_backup_speciation(
     a residual norm of at most ``SPECIATION_ACCEPT_RESIDUAL_MAX`` *and*
     physical validity, so a candidate that already satisfies both is
     accepted directly and the solver is only invoked to *reach* the bar.
-    The same criterion decides a solver result: its ``success`` flag is
-    never consulted (MINPACK lmdif can report non-convergence at a point
+    The same criterion decides a solver result: its diagnostic summary is
+    never consulted (the solver can report a stalled termination at a point
     that already sits at or under the bar). The internal solver's 1e-6 bar
     remains its *target*: a step that meets it never reaches this backup,
     and the 1e-3 acceptance bar only takes over when that target is not
@@ -429,7 +501,7 @@ def lm_backup_speciation(
     if zone.eq.get_stoich_null_space().shape[1] != n_free:
         # The error payload does not dimension the speciation system (it is
         # a failure from another subsystem, or a malformed payload): there
-        # is no meaningful scipy-LM re-solve for it.
+        # is no meaningful LM re-solve for it.
         return None
 
     # The post-reaction concentrations the speciation solve was asked to
@@ -439,9 +511,6 @@ def lm_backup_speciation(
 
     def residual(x_free: NDArray[np.float64]) -> NDArray[np.float64]:
         return zone.eq.speciation_residual(c_after_rt, x_free)
-
-    def jacobian(x_free: NDArray[np.float64]) -> NDArray[np.float64]:
-        return zone.eq.speciation_jacobian(x_free)
 
     # Candidates, in order of preference. The payload may arrive
     # two-dimensional (a PyO3 vector wrapped as a 1-row array); flatten it.
@@ -456,11 +525,12 @@ def lm_backup_speciation(
         return None
 
     x_sol: NDArray[np.float64] | None = None
-    # Why the last rejected candidate was rejected, reported at the end.
-    # ``None`` validity means the physical-validity gate was never the
-    # deciding check for that candidate (mirroring the acceptance chain's
-    # short-circuit order below).
-    last_reject: tuple[bool, float, bool | None] | None = None
+    # Why the last rejected candidate was rejected, reported at the end:
+    # the solver's diagnostic summary, the residual it reached, and whether
+    # the physical-validity gate was the deciding check (``None`` validity
+    # means it was never reached for that candidate, mirroring the
+    # acceptance chain's short-circuit order below).
+    last_reject: tuple[str, float, bool | None] | None = None
     for i, x0 in enumerate(candidates):
         # Evaluate the candidate's residual before spending a solver call on
         # it: if it already sits at or under the acceptance bar and is
@@ -478,39 +548,31 @@ def lm_backup_speciation(
             x_sol = x0
             if verbose:
                 print(
-                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                    f"  LM backup (zone '{zone.name}', step {step_index}): "
                     f"candidate {i} pre-accepted with max|f|={f0_max:.3e}"
                 )
             break
 
-        # A scipy exception (e.g. a MINPACK error on a degenerate Jacobian)
-        # is treated as a rejected candidate: the backup tier must return
-        # ``None`` rather than propagate — the behavior its predecessor
-        # tier had, and the driver relies on it.
+        # A solver exception (e.g. a non-finite residual blow-up inside the
+        # Rust solve) is treated as a rejected candidate: the backup tier
+        # must return ``None`` rather than propagate — the behavior its
+        # predecessor tier had, and the driver relies on it.
         try:
-            result = root(
-                residual,
-                x0,
-                method="lm",
-                jac=jacobian,
-                options={"maxfev": 900},
-            )
+            x_try, summary = _lm_solve_speciation(zone.eq, c_after_rt, x0)
         except Exception as solve_err:
             if verbose:
                 print(
-                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
-                    f"candidate {i} rejected (scipy raised "
+                    f"  LM backup (zone '{zone.name}', step {step_index}): "
+                    f"candidate {i} rejected (solver raised "
                     f"{type(solve_err).__name__}: {solve_err})"
                 )
             continue
-        x_try: NDArray[np.float64] = np.asarray(result.x, dtype=np.float64)
+        x_try = np.asarray(x_try, dtype=np.float64)
         f_try: NDArray[np.float64] = residual(x_try)
         f_max: float = float(np.max(np.abs(f_try))) if f_try.size else 0.0
-        # The acceptance decision never consults scipy's convergence flag
-        # ``result.success`` (lmdif can report non-convergence at a point
-        # that already sits at or under the bar): the residual norm and
-        # physical validity are the arbiters, the same criterion as the
-        # pre-acceptance above.
+        # The acceptance decision never consults the solver's diagnostic
+        # summary: the residual norm and physical validity are the
+        # arbiters, the same criterion as the pre-acceptance above.
         x_finite: bool = bool(np.all(np.isfinite(x_try)))
         under_bar: bool = bool(
             np.isfinite(f_max) and f_max <= SPECIATION_ACCEPT_RESIDUAL_MAX
@@ -519,45 +581,43 @@ def lm_backup_speciation(
             x_sol = x_try
             if verbose:
                 print(
-                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
-                    f"reached the backup bar with max|f|={f_max:.3e} "
-                    f"(success={result.success})"
+                    f"  LM backup (zone '{zone.name}', step {step_index}): "
+                    f"reached the backup bar with max|f|={f_max:.3e} ({summary})"
                 )
             break
         if not (x_finite and under_bar):
-            last_reject = (bool(result.success), f_max, None)
+            last_reject = (summary, f_max, None)
         else:
             # The solver reached a finite point at or under the backup bar:
             # the physical-validity gate is what rejected this candidate.
             last_reject = (
-                bool(result.success),
+                summary,
                 f_max,
                 speciation_conc_valid(zone.eq, x_try),
             )
         if verbose:
             print(
-                f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
-                f"candidate {i} rejected (success={result.success}, "
-                f"max|f|={f_max:.3e})"
+                f"  LM backup (zone '{zone.name}', step {step_index}): "
+                f"candidate {i} rejected ({summary}, max|f|={f_max:.3e})"
             )
 
     if x_sol is None:
         if last_reject is not None:
-            success_r, f_max_r, valid_r = last_reject
+            summary_r, f_max_r, valid_r = last_reject
             if valid_r is None:
                 reason = (
                     f"no solution at or under the "
                     f"{SPECIATION_ACCEPT_RESIDUAL_MAX:.0e} acceptance bar "
-                    f"(max|f|={f_max_r:.3e}, success={success_r})"
+                    f"(max|f|={f_max_r:.3e}; {summary_r})"
                 )
             else:
                 reason = (
                     f"found at max|f|={f_max_r:.3e} but the solution is "
                     f"physically invalid (non-finite or non-positive "
-                    f"concentration; success={success_r})"
+                    f"concentration; {summary_r})"
                 )
             warnings.warn(
-                f"scipy-LM speciation backup (zone '{zone.name}', "
+                f"LM backup (zone '{zone.name}', "
                 f"step {step_index}): no acceptable solution: {reason}",
                 SolverBackupWarning,
             )
@@ -1042,16 +1102,16 @@ class ReactiveTransportModel(HydrologicalModel):
             list[RtStep]: One step per zone, in evaluation order.
 
         Raises:
-            RtNumericalError: If a zone's solve fails in a way the scipy-LM backup applies
+            RtNumericalError: If a zone's solve fails in a way the LM backup applies
                 to and the backup does not converge, or fails while finalizing its step.
                 Wraps the solver's `OptimizationError` and attaches the repro context.
-            OptimizationError: If the failing subsystem has no scipy-LM backup: the
+            OptimizationError: If the failing subsystem has no LM backup: the
                 solver's own error is re-raised with the repro context attached.
             Exception: Any other failure raised by the sweep, re-raised unchanged after
                 the repro context is attached.
 
         Warns:
-            SolverBackupWarning: Whenever a zone fails, whether or not the scipy-LM
+            SolverBackupWarning: Whenever a zone fails, whether or not the LM
                 backup rescues it.
         """
         num_zones: int = len(model)
@@ -1062,7 +1122,7 @@ class ReactiveTransportModel(HydrologicalModel):
         # incoming concentration from the upstream zones already solved this
         # step) in a pure-Rust call, resuming it whenever a zone's Newton
         # solve fails: a failed kinetic solve has its aqueous block
-        # re-solved with `scipy.optimize.root(method='lm')` (see
+        # re-solved with the native Rust Levenberg-Marquardt solver (see
         # `lm_backup_step`), a failed speciation re-equilibration has
         # its free-variable system re-solved the same way (see
         # `lm_backup_speciation`, dispatched on the `subsystem` tag of
@@ -1126,7 +1186,7 @@ class ReactiveTransportModel(HydrologicalModel):
             s_i: NDArray = np.asarray(state[i], dtype=np.float64).copy()
             zone: RtZone = zones[i]
 
-            # Which scipy-LM backup applies is decided by the `subsystem`
+            # Which LM backup applies is decided by the `subsystem`
             # tag on the typed error — the machine-readable discriminator:
             # the dimension of the failed vector is ambiguous, because on
             # networks whose speciation null space carries as many free
@@ -1161,7 +1221,7 @@ class ReactiveTransportModel(HydrologicalModel):
                         zone, s_i, d_i, dt_days, opt_err, step_index, verbose
                     )
                 except Exception as backup_err:
-                    # Finalizing the scipy-LM-rescued step failed: surface
+                    # Finalizing the LM-rescued step failed: surface
                     # it exactly like a direct failure of this zone, with
                     # the repro context attached, so no raw solver exception
                     # ever escapes `step_rt_model`.
@@ -1171,7 +1231,7 @@ class ReactiveTransportModel(HydrologicalModel):
                     backup_err.__rt_repro__ = backup_context  # type: ignore[attr-defined]
                     warnings.warn(
                         f"Failed on zone {i} ('{zone.name}') step {step_index} "
-                        f"during scipy-LM backup finalization: "
+                        f"during LM backup finalization: "
                         f"exception: {type(backup_err).__name__}: {backup_err}",
                         SolverBackupWarning,
                     )
@@ -1192,7 +1252,7 @@ class ReactiveTransportModel(HydrologicalModel):
                     raise
 
             if rescued is not None:
-                # The internal Newton solve stalled but the scipy-LM backup
+                # The internal Newton solve stalled but the LM backup
                 # produced an acceptable step: use it and continue the run. A
                 # rescued step is normal operation, not a failure, so it is
                 # reported only in verbose runs; the user is notified (with a
@@ -1201,13 +1261,13 @@ class ReactiveTransportModel(HydrologicalModel):
                     if is_speciation:
                         print(
                             f"Newton speciation solve failed on zone {i} "
-                            f"('{zone.name}') step {step_index} ({e}); the scipy-LM "
+                            f"('{zone.name}') step {step_index} ({e}); the LM "
                             f"backup solution is used instead and the run continues."
                         )
                     else:
                         print(
                             f"Newton kinetic solve failed on zone {i} "
-                            f"('{zone.name}') step {step_index} ({e}); the scipy-LM "
+                            f"('{zone.name}') step {step_index} ({e}); the LM "
                             f"backup solution is used instead and the run continues."
                         )
                 all_steps.append(rescued)
@@ -1233,14 +1293,14 @@ class ReactiveTransportModel(HydrologicalModel):
             if backup_attempted:
                 if is_speciation:
                     warnings.warn(
-                        f"the scipy-LM backup also failed to converge for "
+                        f"the LM backup also failed to converge for "
                         f"the speciation re-equilibration of zone {i} "
                         f"('{zone.name}') step {step_index}; the run stops.",
                         SolverBackupWarning,
                     )
                 else:
                     warnings.warn(
-                        f"the scipy-LM backup also failed to converge for "
+                        f"the LM backup also failed to converge for "
                         f"zone {i} ('{zone.name}') step {step_index}; the run stops.",
                         SolverBackupWarning,
                     )

@@ -1,9 +1,9 @@
-"""Tests for the scipy-LM backup of the speciation re-equilibration.
+"""Tests for the native-LM backup of the speciation re-equilibration.
 
 When the internal Newton speciation solve (the free-variable system
 that restores chemical equilibrium after a zone's kinetic step) fails,
-the Python driver re-solves the same residual with
-``scipy.optimize.root(method='lm')`` (``lm_backup_speciation``) and
+the Python driver re-solves the same residual with the Rust
+Levenberg-Marquardt solver (``lm_backup_speciation``) and
 finalizes the step through ``RtZone.step`` with ``x_free_override``,
 mirroring the existing kinetic-step backup. This module covers, without
 running a full model:
@@ -17,7 +17,7 @@ running a full model:
   path;
 * the backup's acceptance logic: pre-accepted candidates (the solver
   never called), the residual-bar and physical-validity arbiters (the
-  ``success`` flag is diagnostic-only and never decides acceptance),
+  solver's diagnostic summary never decides acceptance),
   solver rejections (non-finite solution, stalled above the residual
   bar), and mis-dimensioned error payloads;
 * the ``SolverBackupWarning`` emitted when the backup gives up (a real
@@ -28,7 +28,6 @@ running a full model:
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import NoReturn
 
 import numpy as np
@@ -44,7 +43,6 @@ from ..core import (
     OptimizationError,
     RtForcing,
     RtParameters,
-    RtStep,
     RtZone,
     ZoneDimensions,
 )
@@ -282,7 +280,7 @@ def test_backup_preaccepts_candidate_root_without_solver(
     def root_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
         raise AssertionError("the solver must not be called for a pre-accepted candidate")
 
-    monkeypatch.setattr(reactive_transport_model, "root", root_must_not_run)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", root_must_not_run)
 
     rescued = lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
 
@@ -317,7 +315,7 @@ def test_backup_preaccepts_near_miss_without_solver(
     def root_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
         raise AssertionError("the solver must not be called for a pre-accepted candidate")
 
-    monkeypatch.setattr(reactive_transport_model, "root", root_must_not_run)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", root_must_not_run)
 
     err = fake_optimization_error(best_x=list(x_near))
     rescued = lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
@@ -360,7 +358,7 @@ def test_backup_preaccepts_near_miss_without_solver(
 def test_backup_rejects_failed_backup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A scipy-LM result that is non-finite, or that stalls above the
+    """A native-LM result that is non-finite, or that stalls above the
     residual bar, is not used: the backup returns ``None`` so the driver
     stops the run with the original failure. The candidate (7.0 per free
     variable) is finite and well-dimensioned but far from a root, so both
@@ -371,31 +369,29 @@ def test_backup_rejects_failed_backup(
     err = fake_optimization_error(best_x=[7.0] * n_free)
 
     def nan_solution(
-        _func: object, _x0: NDArray[np.float64], **_kwargs: object
-    ) -> SimpleNamespace:
-        return SimpleNamespace(x=np.full(n_free, np.nan), success=True, message="converged")
+        _eq: object, _chms: object, _x0: object
+    ) -> tuple[NDArray[np.float64], str]:
+        return np.full(n_free, np.nan), "LM terminated: Diverging | objective = inf"
 
-    monkeypatch.setattr(reactive_transport_model, "root", nan_solution)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", nan_solution)
     assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
     def above_bar(
-        _func: object, _x0: NDArray[np.float64], **_kwargs: object
-    ) -> SimpleNamespace:
-        return SimpleNamespace(
-            x=np.full(n_free, 7.0), success=False, message="stalled above the bar"
-        )
+        _eq: object, _chms: object, _x0: object
+    ) -> tuple[NDArray[np.float64], str]:
+        return np.full(n_free, 7.0), "LM terminated: Stalled | objective = 1.0"
 
-    monkeypatch.setattr(reactive_transport_model, "root", above_bar)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", above_bar)
     assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
 
-def test_backup_accepts_under_bar_root_regardless_of_success(
+def test_backup_accepts_under_bar_root(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The acceptance decision never consults the solver's convergence
-    flag: a result at or under the acceptance bar with a physically valid
-    root is accepted whatever ``success`` it reported, covering the
-    real-world case where MINPACK lmdif reports non-convergence ("xtol
+    """The acceptance decision never consults the solver's diagnostic
+    summary: a result at or under the acceptance bar with a physically
+    valid root is accepted even when the summary reports a stall,
+    covering the real-world case where the solver stops early ("xtol
     too small" at a stationary point) for an iterate already at or under
     the bar. The root returned here is the zone's true free-variable
     root, so the finalized step matches a fresh zone's internal solve."""
@@ -405,17 +401,14 @@ def test_backup_accepts_under_bar_root_regardless_of_success(
     n_free: int = len(x_root)
     err = fake_optimization_error(best_x=[7.0] * n_free)
 
-    rescued: RtStep | None = None
-    for success in (True, False):
+    def stalled_at_bar(
+        _eq: object, _chms: object, _x0: object
+    ) -> tuple[NDArray[np.float64], str]:
+        return x_root.copy(), "LM terminated: Stalled | objective = 0.0"
 
-        def stalled_at_bar(
-            _func: object, _x0: NDArray[np.float64], **_kwargs: object
-        ) -> SimpleNamespace:
-            return SimpleNamespace(x=x_root.copy(), success=success, message="at the bar")
-
-        monkeypatch.setattr(reactive_transport_model, "root", stalled_at_bar)
-        rescued = lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
-        assert rescued is not None
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", stalled_at_bar)
+    rescued = lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
+    assert rescued is not None
 
     reference = make_zone().step(C0, d, DT_DAYS)
     for field in RT_STEP_FIELDS:
@@ -452,11 +445,11 @@ def test_backup_rejects_converged_but_invalid_candidate(
     )
 
     def converged(
-        _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> SimpleNamespace:
-        return SimpleNamespace(x=np.asarray(x0).copy(), success=True, message="converged")
+        _eq: object, _chms: object, x0: NDArray[np.float64]
+    ) -> tuple[NDArray[np.float64], str]:
+        return np.asarray(x0).copy(), "LM terminated: Converged | objective = 0.0"
 
-    monkeypatch.setattr(reactive_transport_model, "root", converged)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", converged)
 
     assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
@@ -476,7 +469,7 @@ def test_backup_rejects_misdimensioned_error_payload(
     def root_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
         raise AssertionError("the solver must not be called for a mis-dimensioned payload")
 
-    monkeypatch.setattr(reactive_transport_model, "root", root_must_not_run)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", root_must_not_run)
 
     assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
@@ -498,11 +491,11 @@ def test_rejection_emits_solver_backup_warning(
     err = fake_optimization_error(best_x=[7.0] * n_free)
 
     def nan_solution(
-        _func: object, _x0: NDArray[np.float64], **_kwargs: object
-    ) -> SimpleNamespace:
-        return SimpleNamespace(x=np.full(n_free, np.nan), success=True, message="converged")
+        _eq: object, _chms: object, _x0: object
+    ) -> tuple[NDArray[np.float64], str]:
+        return np.full(n_free, np.nan), "LM terminated: Diverging | objective = inf"
 
-    monkeypatch.setattr(reactive_transport_model, "root", nan_solution)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", nan_solution)
 
     with pytest.warns(SolverBackupWarning) as record:
         assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 37, False) is None
@@ -536,11 +529,11 @@ def test_rejection_warning_carries_rejection_reason(
     )
 
     def converged(
-        _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> SimpleNamespace:
-        return SimpleNamespace(x=np.asarray(x0).copy(), success=True, message="converged")
+        _eq: object, _chms: object, x0: NDArray[np.float64]
+    ) -> tuple[NDArray[np.float64], str]:
+        return np.asarray(x0).copy(), "LM terminated: Converged | objective = 0.0"
 
-    monkeypatch.setattr(reactive_transport_model, "root", converged)
+    monkeypatch.setattr(reactive_transport_model, "_lm_solve_speciation", converged)
 
     with pytest.warns(SolverBackupWarning) as record:
         assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
