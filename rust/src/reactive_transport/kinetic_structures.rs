@@ -8,7 +8,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use crate::{
     common_types::RtForcing,
     math::{
-        approx_fprime, find_root_multi_analytic_then_lm_bounded, invalid_state_error, max_abs,
+        approx_fprime, find_root_multi_analytic_bounded, invalid_state_error, max_abs,
         null_space_scipy, pinv_scipy, tag_subsystem, IterBox, OptimizerState,
     },
     molar, molar_per_time,
@@ -40,7 +40,7 @@ const PARAMETERS_PER_MINERAL: usize = 4;
 const SPECIATION_X_FREE_HALF_WIDTH: f64 = 50.0;
 
 /// Floor (mol/L) applied in the TST activity expressions before `log10`.
-/// Root finders (Newton, LM, fsolve) can probe trial states with zero or
+/// Root finders (Newton, scipy-LM) can probe trial states with zero or
 /// negative concentrations; keeping each log-contribution large but finite
 /// instead of NaN is what the solvers' sufficiency checks require.
 ///
@@ -48,7 +48,7 @@ const SPECIATION_X_FREE_HALF_WIDTH: f64 = 50.0;
 /// (a softplus) instead of a hard `max(c, LOG10_CONC_FLOOR)` clamp: the
 /// hard clamp created a derivative kink at every zero-concentration plane
 /// (the value is C^0 there, while dQ/dc jumped from 0 to a finite O(1)
-/// value), and that kink is what stalled Newton / LM at the zero-CO3
+/// value), and that kink is what stalled Newton at the zero-CO3
 /// plane. The floor is still the exact value used below c ≈ -6e-28, so the
 /// old extreme-behaviour sanitisation (log10 = -300) is preserved.
 const LOG10_CONC_FLOOR: f64 = 1e-300;
@@ -473,10 +473,10 @@ impl EquilibriumParameters {
     // to 0.0/inf (an ill-conditioned plateau the residual bar cannot see) is
     // rejected with a typed `OptimizationError` instead of returned.
     //
-    // `backup_tol` is threaded to the Newton / LM chain and relaxes only the
+    // `backup_tol` is threaded to the Newton solve and relaxes only the
     // stall / budget-exhaustion acceptance of its best iterate (see
     // `MULTI_TOL_BACKUP`): supply it when re-equilibrating a state that the
-    // normal kinetic solve already stalled (the fsolve-backup completion in
+    // normal kinetic solve already stalled (the scipy-LM-backup completion in
     // `RtZone::step_with_solution`), `None` for a normal step.
     pub fn x_free_solve_rust(
         &self,
@@ -491,8 +491,8 @@ impl EquilibriumParameters {
 
         // A network with no equilibrium reactions has an empty null space and
         // therefore no free variables: there is nothing to solve for. Return the
-        // (empty) initial guess instead of attempting a degenerate / non-square
-        // Newton or Levenberg-Marquardt step, which would panic with an ndarray
+        // (empty) initial guess instead of attempting a degenerate Newton
+        // step, which would panic with an ndarray
         // shape error (e.g. "2 x 2 and 0 x 1").
         if spec_free == 0 {
             return Ok(initial_x.clone());
@@ -530,19 +530,20 @@ impl EquilibriumParameters {
         let f_to_solve = |x: &Array1<f64>| self.residual_rust(x, &c_tot);
         let j_to_solve = |x: &Array1<f64>| self.jacobian_residual_rust(x);
 
-        // Solve with Newton's method using the analytical Jacobian, falling back
-        // to Levenberg-Marquardt (itself using the analytic Jacobian) if that fails to
-        // converge. LM resumes from the best iterate Newton reached.
+        // Solve with Newton's method using the analytical Jacobian. If it
+        // fails to converge, the typed `OptimizationError` (carrying the best
+        // iterate Newton reached) propagates to the Python driver, which runs
+        // its scipy-LM backup tier warm-started from `best_x`.
         //
-        // Every iterate of both solves is confined to a box centered on the
-        // warm start with half-width SPECIATION_X_FREE_HALF_WIDTH (log10
-        // decades): without the bound, the damped steps could random-walk the
-        // Jacobian's near-null directions to |x_free| ~ 1e13, from which the
-        // concentrations under/overflow and the validity gate below must
-        // reject the solve (and the failed vector would poison the next
-        // step's warm start if it were ever cached).
+        // Every iterate is confined to a box centered on the warm start with
+        // half-width SPECIATION_X_FREE_HALF_WIDTH (log10 decades): without the
+        // bound, the damped steps could random-walk the Jacobian's near-null
+        // directions to |x_free| ~ 1e13, from which the concentrations
+        // under/overflow and the validity gate below must reject the solve
+        // (and the failed vector would poison the next step's warm start if
+        // it were ever cached).
         let box_: IterBox = IterBox::centered_on(initial_x, SPECIATION_X_FREE_HALF_WIDTH);
-        let x_free: Array1<f64> = match find_root_multi_analytic_then_lm_bounded(
+        let x_free: Array1<f64> = match find_root_multi_analytic_bounded(
             &f_to_solve,
             &j_to_solve,
             initial_x.clone(),
@@ -551,11 +552,11 @@ impl EquilibriumParameters {
             verbose,
         ) {
             Ok(x) => x,
-            // The shared Newton / LM chain does not know which subsystem it
-            // is serving (its message carries only the hard-coded
-            // "reactive-transport" label). Tag the error at this boundary so
-            // the Python driver can route the fsolve backup to the
-            // speciation sub-problem via `err.subsystem`.
+            // The Newton solve does not know which subsystem it is serving
+            // (its message carries only the hard-coded "reactive-transport"
+            // label). Tag the error at this boundary so the Python driver can
+            // route the scipy-LM backup to the speciation sub-problem via
+            // `err.subsystem`.
             Err(e) => return Err(tag_subsystem(e, "speciation")),
         };
 
@@ -786,9 +787,10 @@ impl EquilibriumParameters {
     /// (see [`EquilibriumParameters::totals_rust`]) exactly as the internal
     /// solve does.
     ///
-    /// Exposed for the Python-side `scipy.optimize.fsolve` backup in
+    /// Exposed for the Python-side scipy-LM backup
+    /// (`scipy.optimize.root(method='lm')`) in
     /// `ReactiveTransportModel.step_rt_model`, which re-solves the same
-    /// residual the Rust Newton / LM chain failed to converge and needs
+    /// residual the Rust Newton solve failed to converge and needs
     /// `c_tot` without reconstructing it on the Python side.
     #[pyo3(signature = (chms, x_free))]
     pub fn speciation_residual<'py>(
@@ -805,8 +807,8 @@ impl EquilibriumParameters {
     /// Analytic Jacobian of the speciation residual with respect to
     /// `x_free` (`-ln(10) * (A * g[:, None]) @ N`, see
     /// [`EquilibriumParameters::jacobian_residual_rust`]); the same matrix
-    /// the Rust Newton / LM chain uses, exposed as the `fprime` argument of
-    /// the Python-side `scipy.optimize.fsolve` backup.
+    /// the Rust Newton solve uses, exposed as the `jac` argument of
+    /// the Python-side scipy-LM backup (`scipy.optimize.root(method='lm')`).
     pub fn speciation_jacobian<'py>(
         &self,
         py: Python<'py>,
@@ -818,7 +820,7 @@ impl EquilibriumParameters {
 
     /// Solve the speciation free variables `x_free` for the supplied
     /// concentrations `chms` from an explicit warm start `initial_x`, using
-    /// the same bounded Newton / LM chain the internal zone step uses, and
+    /// the same bounded Newton solve the internal zone step uses, and
     /// return the solved `x_free` (not the equilibrium concentrations).
     ///
     /// A solved vector whose concentrations are non-finite or non-positive

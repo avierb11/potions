@@ -10,8 +10,8 @@ use std::fmt;
 /// arithmetic on fresh ndarrays, so it is contiguous (standard / row-major, C
 /// order). We coerce it to a standard-layout COW view and hand faer a
 /// **zero-copy** `MatRef::from_row_major_slice` instead of an element-by-element
-/// `O(n²)` copy — the old path re-copied every entry on *every* Newton /
-/// Levenberg–Marquardt iteration. The rhs is taken by a cheap `to_vec()` so the
+/// `O(n²)` copy — the old path re-copied every entry on *every* Newton
+/// iteration. The rhs is taken by a cheap `to_vec()` so the
 /// solver can write the solution in place.
 fn solve_f64(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>, String> {
     let (nrows, ncols) = a.dim();
@@ -90,17 +90,17 @@ const FIND_ROOT_TOL: f64 = 1e-6;
 const FIND_ROOT_MAXITER: usize = 100;
 const MULTI_MAXITER: usize = 100;
 /// Absolute-residual convergence bar for the multi-species solvers
-/// (Newton + Levenberg-Marquardt fallback). The error is measured as the
+/// (Newton's method). The error is measured as the
 /// *component-wise maximum* `max|f|` (absolute error per conservation/charge
 /// balance), so `MULTI_TOL = 1e-6` is exactly "absolute error < 1e-6".
 const MULTI_TOL: f64 = 1e-6;
 
 /// Backup-tier acceptance bar for the *completion* solve that finalizes a
-/// step rescued by the Python fsolve backup (`RtZone::step_with_solution`).
+/// step rescued by the Python scipy-LM backup (`RtZone::step_with_solution`).
 ///
-/// When the internal Newton / LM kinetic chain stalls, the Python driver
-/// re-solves the step with `scipy.optimize.fsolve` — vetting the candidate
-/// against its own 1e-3 `FSOLVE_BACKUP_RESIDUAL_MAX` — and finalizes it
+/// When the internal Newton kinetic solve stalls, the Python driver
+/// re-solves the step with `scipy.optimize.root(method='lm')` — vetting the
+/// candidate against its own 1e-3 `LM_BACKUP_RESIDUAL_MAX` — and finalizes it
 /// through `step_with_solution`. The speciation re-equilibration that
 /// finalizes such a step starts from a stalled, ill-conditioned basin, and
 /// there the shared 1e-6 bar is not reachable within the iteration budget:
@@ -169,8 +169,8 @@ pub struct OptimizationError {
     #[pyo3(get)]
     pub lambdas: Vec<f64>,
     /// The iterate with the smallest residual the solver ever reached — the
-    /// natural warm start for a backup solve (e.g. `scipy.optimize.fsolve` in
-    /// `ReactiveTransportModel.step_rt_model`).
+    /// natural warm start for a backup solve (e.g. the scipy-LM tier
+    /// `scipy.optimize.root(method='lm')` in `ReactiveTransportModel.step_rt_model`).
     #[pyo3(get)]
     pub best_x: Vec<f64>,
     /// Residual norm (max|f|) at [`OptimizationError::best_x`].
@@ -181,7 +181,7 @@ pub struct OptimizationError {
     /// The subsystem that owns the failed solve, e.g. `"speciation"` or
     /// `"kinetic"`; empty for solvers outside a named subsystem. Set on the
     /// Rust side by [`tag_subsystem`] when a shared-solver error crosses a
-    /// subsystem boundary, so the Python driver can route the fsolve backup
+    /// subsystem boundary, so the Python driver can route the scipy-LM backup
     /// to the right sub-problem (the failure *message* names the subsystem
     /// only in prose; this field is the machine-readable discriminator).
     #[pyo3(get, set)]
@@ -344,21 +344,6 @@ fn describe_vector(v: &Array1<f64>) -> String {
         s.push_str(&format!(", Inf@{}", shown));
     }
     s
-}
-
-/// Build the human-readable failure line for a solver `OptimizerState` (used by
-/// the Levenberg-Marquardt path, which constructs states directly rather than
-/// through [`make_error_from_parts`]).
-fn enrich_state_message(state: &OptimizerState, subsystem: &str, reason: &str) -> String {
-    let diag = format!(
-        "iteration={}/{} | max|f|={} | x=[{}] | J: {}",
-        state.iteration,
-        MULTI_MAXITER,
-        state.error,
-        describe_vector(&state.final_x),
-        describe_matrix(&state.jacobian)
-    );
-    format!("Levenberg-Marquardt ({}): {} | {}", subsystem, reason, diag)
 }
 
 /// Summarize a Jacobian matrix for diagnostics: shape, mean, max `|·|`, the
@@ -642,13 +627,13 @@ fn optimization_error_to_pyerr(err: OptimizationError) -> PyErr {
 
 /// Tag a solver error with the subsystem that owns it.
 ///
-/// The multi-species Newton / LM chain in this module is *shared* by several
+/// The multi-species Newton solvers in this module are *shared* by several
 /// subsystems: the kinetic step solve and the speciation re-equilibration
-/// both call into it, so the [`OptimizationError`] it raises cannot know by
-/// itself which subsystem failed (its message carries only the hard-coded
+/// both call into them, so the [`OptimizationError`] they raise cannot know
+/// by itself which subsystem failed (its message carries only the hard-coded
 /// `"reactive-transport"` label). Each subsystem's entry point calls this on
 /// the error before propagating it, so the Python driver can route the
-/// fsolve backup to the right sub-problem via `err.subsystem`.
+/// scipy-LM backup to the right sub-problem via `err.subsystem`.
 ///
 /// Errors that are not `OptimizationError` instances (e.g. plain
 /// `ValueError`s) pass through untouched; a failed `subsystem` attribute
@@ -1007,40 +992,14 @@ where
     }
 }
 
-/// Newton-with-analytical-Jacobian followed by a Levenberg-Marquardt fallback
-/// that *resumes from the best iterate Newton reached*, rather than restarting
-/// from the original warm start.
+/// Find the root of a nonlinear system using Newton's method with an
+/// *analytical* Jacobian, with every iterate confined to `box_`.
 ///
-/// Newton is the preferred solver (efficient, analytic Jacobian, line search);
-/// LM is only reached when Newton genuinely cannot reach `max|f| <= MULTI_TOL`.
-/// The fallback also receives the analytic Jacobian, so it is not degraded by
-/// finite-difference noise.
-pub fn find_root_multi_analytic_then_lm<'a, F, G>(
-    f: &F,
-    jf: &G,
-    x_0: Array1<f64>,
-    verbose: bool,
-) -> PyResult<Array1<f64>>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-    G: Fn(&Array1<f64>) -> Array2<f64>,
-{
-    match newton_analytic_core(f, jf, x_0, None, None, verbose) {
-        Ok(x) => Ok(x),
-        Err(parts) => levenberg_marquardt_with_jacobian(f, jf, parts.best_x, verbose),
-    }
-}
-
-/// Newton-with-analytical-Jacobian followed by a Levenberg-Marquardt
-/// fallback, with every iterate of *both* solvers confined to `box_`.
-///
-/// Same contract as [`find_root_multi_analytic_then_lm`]; the only difference
-/// is that each Newton/LM step is clipped to the largest fraction that keeps
-/// the trial point inside `box_` (a per-coordinate hyper-rectangle, typically
+/// Same contract as [`find_root_multi_analytic`]; the only difference is that
+/// each full Newton step is clipped to the largest fraction that keeps the
+/// trial point inside `box_` (a per-coordinate hyper-rectangle, typically
 /// centered on the warm start). A step whose feasible fraction is zero is
-/// treated as a stall/rejection instead of a move. With no box
-/// ([`find_root_multi_analytic_then_lm`]) the historical unbounded behavior is
-/// reproduced exactly.
+/// treated as a stall/rejection instead of a move.
 ///
 /// Intended for the speciation sub-solve, where the free variables live in
 /// log10 space and the Jacobian's near-null directions (condition number
@@ -1048,10 +1007,13 @@ where
 /// steps to |x_free| ~ 1e13, from which `10^(N x + b)` over/underflows and the
 /// accepted state fails the physical-validity gate.
 ///
-/// `backup_tol` is threaded unchanged to both stages: it relaxes only their
-/// stall / budget-exhaustion acceptance of the best iterate (see
-/// [`MULTI_TOL_BACKUP`]); `None` reproduces the historical behavior exactly.
-pub fn find_root_multi_analytic_then_lm_bounded<'a, F, G>(
+/// `backup_tol` relaxes only the *final acceptance* of the best iterate when
+/// the run stalls or exhausts its budget (see [`MULTI_TOL_BACKUP`]); the
+/// per-iteration convergence target stays `MULTI_TOL`. `None` keeps the normal
+/// bar. On failure the typed `OptimizationError` is returned unchanged,
+/// carrying the best iterate (`best_x`) so the Python scipy-LM backup tier
+/// can warm-start from it.
+pub fn find_root_multi_analytic_bounded<'a, F, G>(
     f: &F,
     jf: &G,
     x_0: Array1<f64>,
@@ -1065,22 +1027,15 @@ where
 {
     match newton_analytic_core(f, jf, x_0, Some(box_), backup_tol, verbose) {
         Ok(x) => Ok(x),
-        Err(parts) => levenberg_marquardt_with_jacobian_bounded(
-            f,
-            jf,
-            parts.best_x,
-            box_,
-            backup_tol,
-            verbose,
-        ),
+        Err(parts) => Err(newton_failure(parts)),
     }
 }
 
-/// Shared Newton iterate body used by the analytic and
-/// analytic-then-Levenberg-Marquardt entry points. Returns `Ok(best_x)` when the
-/// absolute-residual bar is met; otherwise `Err(MultiFailureParts)` carrying the
-/// usual diagnostics *plus* the best iterate (`best_x`) and its error, so a
-/// caller can warm-start a fallback from the best point Newton saw.
+/// Shared Newton iterate body used by the analytic entry points. Returns
+/// `Ok(best_x)` when the absolute-residual bar is met; otherwise
+/// `Err(MultiFailureParts)` carrying the usual diagnostics *plus* the best
+/// iterate (`best_x`) and its error, so the caller can warm-start the Python
+/// scipy-LM backup tier from the best point Newton saw.
 ///
 /// When `box_` is `Some`, each full Newton step is clipped to the largest
 /// fraction that keeps the trial point inside the box; a fully blocked step
@@ -1269,28 +1224,6 @@ where
     }
 }
 
-/// Newton-with-fused-analytical-Jacobian followed by a Levenberg-Marquardt
-/// fallback that resumes from Newton's best iterate and reuses the analytic
-/// Jacobian (extracted from the fused evaluation), rather than restarting from
-/// the original warm start with a finite-difference Jacobian.
-pub fn find_root_multi_analytic_fused_then_lm<'a, E>(
-    ej: E,
-    x_0: Array1<f64>,
-    verbose: bool,
-) -> PyResult<Array1<f64>>
-where
-    E: Fn(&Array1<f64>) -> (Array1<f64>, Array2<f64>),
-{
-    match newton_fused_core(&ej, x_0, verbose) {
-        Ok(x) => Ok(x),
-        Err(parts) => {
-            let f_lm = |c: &Array1<f64>| ej(c).0;
-            let jf_lm = |c: &Array1<f64>| ej(c).1;
-            levenberg_marquardt_with_jacobian(&f_lm, &jf_lm, parts.best_x, verbose)
-        }
-    }
-}
-
 /// Shared Newton iterate body for the fused entry points; see
 /// [`newton_analytic_core`] for the contract.
 fn newton_fused_core<E>(
@@ -1431,348 +1364,6 @@ where
         fxs,
         jacobians,
     })
-}
-
-pub fn levenberg_marquardt<'a, F>(f: &F, x_0: Array1<f64>, verbose: bool) -> PyResult<Array1<f64>>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-{
-    levenberg_marquardt_impl(f, None, x_0, None, None, verbose)
-}
-
-/// Levenberg-Marquardt with an *analytical* Jacobian. The Jacobian of the
-/// residual is supplied by `jf` (e.g. the analytical speciation Jacobian) so the
-/// fallback is not degraded by finite-difference noise on residuals spanning
-/// many orders of magnitude.
-pub fn levenberg_marquardt_with_jacobian<'a, F, G>(
-    f: &F,
-    jf: &G,
-    x_0: Array1<f64>,
-    verbose: bool,
-) -> PyResult<Array1<f64>>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-    G: Fn(&Array1<f64>) -> Array2<f64>,
-{
-    levenberg_marquardt_impl(f, Some(jf), x_0, None, None, verbose)
-}
-
-/// Levenberg-Marquardt with an analytical Jacobian, with every trial point
-/// confined to `box_` (see [`IterBox`]). The unbounded
-/// [`levenberg_marquardt_with_jacobian`] is the same solver with no box.
-///
-/// The backtracking start is the largest fraction of the damped step that
-/// stays inside the box (the full step when no box is given), so the
-/// historical trial sequence `{1, 1/2, ...}` is reproduced exactly in the
-/// unbounded case; a fully blocked step is rejected and damped instead of
-/// tested.
-///
-/// `backup_tol` relaxes only the stall / budget-exhaustion acceptance of the
-/// best iterate (see [`MULTI_TOL_BACKUP`]); `None` reproduces the historical
-/// behavior exactly.
-pub fn levenberg_marquardt_with_jacobian_bounded<'a, F, G>(
-    f: &F,
-    jf: &G,
-    x_0: Array1<f64>,
-    box_: &IterBox,
-    backup_tol: Option<f64>,
-    verbose: bool,
-) -> PyResult<Array1<f64>>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-    G: Fn(&Array1<f64>) -> Array2<f64>,
-{
-    levenberg_marquardt_impl(f, Some(jf), x_0, Some(box_), backup_tol, verbose)
-}
-
-/// Shared Levenberg-Marquardt iterate body (finite-difference or analytic
-/// Jacobian). When `box_` is `Some`, trial steps are clipped to the box (see
-/// [`max_alpha_in_box`]); a fully blocked step is rejected and damped. With
-/// `box_ = None` the historical unbounded behavior is reproduced exactly.
-///
-/// `backup_tol` relaxes only the *acceptance* sites that rescue a stalled or
-/// budget-exhausted run (the `step_converged` acceptances and the final
-/// best-iterate acceptance): with a backup tier supplied, those sites accept
-/// `max|f| <= backup_tol` instead of `max|f| <= MULTI_TOL` (see
-/// [`MULTI_TOL_BACKUP`]). The primary per-iteration exit stays `MULTI_TOL`,
-/// so the iterate always keeps aiming for the full bar and the loosening can
-/// only rescue a run that would otherwise error. `None` reproduces the
-/// historical behavior exactly.
-fn levenberg_marquardt_impl<'a, F>(
-    f: &F,
-    jac: Option<&dyn Fn(&Array1<f64>) -> Array2<f64>>,
-    x_0: Array1<f64>,
-    box_: Option<&IterBox>,
-    backup_tol: Option<f64>,
-    verbose: bool,
-) -> PyResult<Array1<f64>>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-{
-    // The bar the stalled / exhausted run may accept for its best iterate:
-    // the normal bar unless a backup-tier tolerance is supplied.
-    let accept_tol: f64 = backup_tol.unwrap_or(MULTI_TOL);
-    let mut x: Array1<f64> = x_0.clone();
-    let mut f_x: Array1<f64> = f(&x);
-    // Levenberg-Marquardt's damping/gain-ratio machinery is phrased in terms of
-    // the canonical summed-squared objective 0.5*||f||^2...
-    let mut err: f64 = 0.5 * f_x.dot(&f_x);
-    // ...but convergence and acceptance are judged on the component-wise
-    // absolute residual max|f|, the same metric the Newton primary uses, so the
-    // whole solver chain agrees on what "absolute error <= MULTI_TOL" means.
-    let mut err_max: f64 = max_abs(&f_x);
-    let mut best_x: Array1<f64> = x.clone();
-    let mut best_err: f64 = err_max;
-    let mut jac_x: Array2<f64> = Array2::zeros((1, 1));
-    let mut errors: Vec<f64> = Vec::with_capacity(MULTI_MAXITER + 1);
-    let mut xs: Vec<Array1<f64>> = vec![x.clone()];
-    let mut fxs: Vec<Array1<f64>> = vec![f_x.clone()];
-    let mut jacobians: Vec<Array2<f64>> = Vec::new();
-    let mut lambda = 1e-6;
-    let mut lambdas: Vec<f64> = vec![lambda];
-    errors.push(err_max);
-
-    for i in 0..MULTI_MAXITER {
-        if err_max <= MULTI_TOL {
-            return Ok(x);
-        }
-
-        jac_x = match jac {
-            Some(jf) => jf(&x),
-            None => approx_fprime(f, &x, verbose),
-        };
-
-        if x.is_any_nan() || f_x.is_any_nan() || jac_x.is_any_nan() {
-            let final_state = OptimizerState {
-                iteration: i,
-                final_x: x.clone(),
-                last_f_x: f_x.clone(),
-                initial_x: x_0.clone(),
-                jacobian: jac_x.clone(),
-                error: err_max,
-                errors,
-                xs,
-                fxs,
-                jacobians,
-                lambdas,
-                best_x: best_x.clone(),
-                best_err,
-            };
-
-            let err = OptimizationError::from_state(
-                final_state.clone(),
-                enrich_state_message(
-                    &final_state,
-                    "reactive-transport",
-                    "NaN/Inf encountered in iteration",
-                ),
-                "",
-            );
-            return Err(optimization_error_to_pyerr(err));
-        }
-
-        let jac_x_t = jac_x.t();
-        let a_mat_base: Array2<f64> = jac_x_t.dot(&jac_x);
-        let diag_a = a_mat_base.diag().to_owned();
-        let mut a_mat_damped = a_mat_base.clone();
-
-        for i in 0..a_mat_damped.nrows() {
-            a_mat_damped[(i, i)] += lambda * diag_a[i];
-        }
-
-        let b: Array1<f64> = jac_x_t.dot(&f_x);
-
-        let step: Array1<f64> = match solve_with_fallback_f64(&a_mat_damped, &b) {
-            Ok(v) => v,
-            Err(e) => {
-                let final_state = OptimizerState {
-                    iteration: i,
-                    final_x: x.clone(),
-                    last_f_x: f_x.clone(),
-                    initial_x: x_0.clone(),
-                    jacobian: jac_x.clone(),
-                    error: err_max,
-                    errors,
-                    xs,
-                    fxs,
-                    jacobians,
-                    lambdas,
-                    best_x: best_x.clone(),
-                    best_err,
-                };
-                let opt_err = OptimizationError::from_state(
-                    final_state.clone(),
-                    enrich_state_message(
-                        &final_state,
-                        "reactive-transport",
-                        &format!("linear solve failed: {}", e),
-                    ),
-                    "",
-                );
-                return Err(optimization_error_to_pyerr(opt_err));
-            }
-        };
-
-        let step_converged = newton_relative_step_step(&x, &step);
-
-        // Full-step quantities, reused by the backtracking loop below: for
-        // the displacement `-alpha*step` the quadratic model's predicted
-        // objective decrease is `alpha * step·b - 0.5 * alpha^2 *
-        // stepᵀA·step` (alpha = 1 is the historical formula), so a
-        // shortened step costs only extra residual evaluations, not a
-        // re-solve or a re-Jacobian.
-        let step_b: f64 = step.dot(&b);
-        let step_a_step: f64 = step.dot(&a_mat_base.dot(&step));
-
-        // Armijo-style backtracking on the damped step, mirroring the line
-        // search every full Newton step gets: a step that fails to decrease
-        // the objective is retried at half length before it is rejected. The
-        // quadratic model can mis-predict a step that overshoots a kink or a
-        // flat non-unique manifold, in which case the shorter step still
-        // descends and accepting it makes progress where the historical
-        // "reject + double lambda" stalls.
-        // Bounded variant: start backtracking at the largest fraction of the
-        // damped step that stays inside the box, not at the full step (the
-        // full-step quantities `step_b` / `step_a_step` above are scaled by
-        // alpha in the predicted-reduction formula, so a shortened start only
-        // costs extra residual evaluations, not a re-solve or a re-Jacobian).
-        let alpha_max: f64 = match box_ {
-            Some(b) => max_alpha_in_box(&x, &step, b),
-            None => 1.0,
-        };
-        let alpha_min: f64 = 2.0_f64.powi(-(LINE_SEARCH_MAX as i32));
-        if alpha_max <= 0.0 {
-            // The box blocks every positive fraction of this step (the
-            // iterate sits on its boundary and the step points outside):
-            // reject it and become more cautious, exactly as a failed test
-            // would.
-            lambda *= 2.0;
-            lambda = lambda.min(1e16); // Upper bound for lambda
-        } else {
-            let mut alpha: f64 = alpha_max;
-            let mut x_test: Array1<f64> = &x - &(alpha * &step);
-            let mut f_x_test: Array1<f64> = f(&x_test);
-            let mut err_test: f64 = 0.5 * f_x_test.dot(&f_x_test);
-            let mut err_test_max: f64 = max_abs(&f_x_test);
-            let mut actual_reduction: f64 = err - err_test;
-            let mut predicted_reduction: f64 = alpha * step_b - 0.5 * (alpha * alpha) * step_a_step;
-            loop {
-                // Track the best iterate so a stalled (damping-limited) run can
-                // still return the most reduced residual it ever reached. Every
-                // tested point is inside the box, so `best_x` stays there too.
-                if err_test_max < best_err && !err_test_max.is_nan() {
-                    best_err = err_test_max;
-                    best_x = x_test.clone();
-                }
-                // `<=` (not the historical `==`): a non-power-of-two start
-                // fraction never lands exactly on `alpha_min`, so the halving
-                // series must also terminate by crossing it.
-                if actual_reduction > 0.0 || alpha <= alpha_min {
-                    break;
-                }
-                alpha *= 0.5;
-                x_test = &x - &(alpha * &step);
-                f_x_test = f(&x_test);
-                err_test = 0.5 * f_x_test.dot(&f_x_test);
-                err_test_max = max_abs(&f_x_test);
-                actual_reduction = err - err_test;
-                predicted_reduction = alpha * step_b - 0.5 * (alpha * alpha) * step_a_step;
-            }
-
-            // Gain ratio of the (possibly shortened) step. The floor on the
-            // predicted decrease is relative (1e-12 * err, err = 0.5*‖f‖²)
-            // rather than the historical absolute 1e-12: at a huge residual a
-            // predicted decrease that is a negligible sliver of the objective is
-            // model noise (the historical floor passed it), while near
-            // convergence the absolute floor zeroed the gain ratio and forced
-            // pure damping on steps that still descend.
-            let rho: f64 = if predicted_reduction.abs() < 1e-12 * err {
-                0.0
-            } else {
-                actual_reduction / predicted_reduction
-            };
-
-            if rho > 0.0 {
-                // The step was good, accept it
-                x = x_test;
-                f_x = f_x_test;
-                err = err_test;
-                err_max = err_test_max;
-
-                // Update lambda based on how good the prediction was
-                lambda *= ((1.0 / 3.0) as f64).max(1.0 - (2.0 * rho - 1.0).powi(3));
-                lambda = lambda.max(1e-16); // Lower bound for lambda
-
-                // Only record state on successful steps
-                errors.push(err_max);
-                xs.push(x.clone());
-                fxs.push(f_x.clone());
-                lambdas.push(lambda);
-                jacobians.push(jac_x.clone());
-
-                if step_converged && err_max <= accept_tol {
-                    return Ok(x);
-                }
-            } else {
-                // The step was bad, reject it and become more cautious
-                lambda *= 2.0;
-                lambda = lambda.min(1e16); // Upper bound for lambda
-
-                // Do not record the state, as we haven't moved
-            }
-        }
-
-        // The iterate has stopped moving (relative step converged, e.g. damping at
-        // its cap): accept the best iterate only if it still meets the *absolute*
-        // residual bar (`accept_tol`: 1e-6 normally, the backup tier on a
-        // rescue-completion solve). No relative loosening is allowed: with a
-        // cold-start residual above 1e3 a fraction-of-initial bar would accept a
-        // plateau that sits above the absolute bar, and on ill-conditioned
-        // speciation systems that plateau can carry non-physical (overflowed /
-        // underflowed) concentrations that poison the next step's warm start.
-        if step_converged && best_err <= accept_tol {
-            return Ok(best_x);
-        }
-
-        if verbose {
-            Python::attach(|py| {
-                py.detach(|| {
-                    eprintln!("x after i={}: {}", i, &x);
-                    eprintln!("err: {}", err_max);
-                    eprintln!("\n\n");
-                })
-            });
-        }
-    }
-
-    // Iteration budget exhausted: prefer the best iterate if it meets the bar
-    // (backup-tier when a `backup_tol` was supplied for a rescue-completion solve).
-    if best_err <= accept_tol {
-        return Ok(best_x);
-    }
-
-    let final_state = OptimizerState {
-        iteration: MULTI_MAXITER,
-        final_x: x.clone(),
-        last_f_x: f_x.clone(),
-        initial_x: x_0.clone(),
-        jacobian: jac_x.clone(),
-        error: err_max,
-        errors,
-        xs,
-        fxs,
-        jacobians,
-        lambdas,
-        best_x: best_x.clone(),
-        best_err,
-    };
-
-    let err = OptimizationError::from_state(
-        final_state.clone(),
-        enrich_state_message(&final_state, "reactive-transport", "did not converge"),
-        "",
-    );
-    Err(optimization_error_to_pyerr(err))
 }
 
 pub fn matmul(a: &Array2<f64>, x: &Array1<f64>) -> Result<Array1<f64>, MatMulError> {

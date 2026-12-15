@@ -97,6 +97,7 @@ results directory.
 import base64
 import binascii
 import math
+import pickle
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -104,7 +105,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import TextIOBase
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import numpy as np
 import pandas as pd
@@ -121,6 +122,7 @@ from potions.line_search import (
 )
 from potions.reactive_transport.rt_zone import WaterVolumeError
 from potions.result_saving import save_hydro_run, save_model_run
+from potions.utils import RtNumericalError
 from PySide6.QtCore import (
     QAbstractItemModel,
     QAbstractTableModel,
@@ -168,6 +170,7 @@ from PySide6.QtWidgets import (
     QStyleOptionButton,
     QStyleOptionViewItem,
     QStyledItemDelegate,
+    QTabWidget,
     QTableView,
     QToolBar,
     QHBoxLayout,
@@ -344,17 +347,29 @@ SPINNER_FRAMES: Final[tuple[str, ...]] = ("▖", "▘", "▝", "▗")
 OBJECTIVE_PANEL_MARGINS: Final[tuple[int, int, int, int]] = (12, 4, 12, 8)
 
 # The vertical spacing (px) between the fixed objective panel's
-# consecutive visible blocks (headings, tables, the weights grid).
+# consecutive visible blocks (the section headings and the sections'
+# tab widgets).
 OBJECTIVE_PANEL_SPACING: Final[int] = 4
 
-# The horizontal spacing (px) between one objective table and the
-# weights grid beside it, and between the columns of that grid (its
-# metric-label column and each target's spin-box column).
+# The horizontal spacing (px) between the columns of an objective
+# weights grid (its metric-label column and each target's spin-box
+# column).
 OBJECTIVE_WEIGHTS_SPACING: Final[int] = 8
 
 # The vertical spacing (px) between the rows of an objective weights
 # grid (its target-label row and each metric's row of spin boxes).
 OBJECTIVE_WEIGHTS_ROW_SPACING: Final[int] = 2
+
+# The page indices of one objective section's tab widget: the values
+# table's page and the weights grid's page.
+OBJECTIVE_VALUES_TAB: Final[int] = 0
+OBJECTIVE_WEIGHTS_TAB: Final[int] = 1
+
+# The objective sections' tab widgets draw a thin pane frame around
+# their pages (px); a section's measured block adds it on every side
+# so the fixed panel never squeezes a page's content.  The tab bar's
+# own height is measured from the tab bar instead of being fixed.
+OBJECTIVE_TABS_PANE_FRAME: Final[int] = 4
 
 # The metrics the line search can optimize: the metrics with 1 as
 # their optimal value, so the search maximizes them (minimizing
@@ -2931,29 +2946,29 @@ class MainWindow(QMainWindow):
         Build the fixed-size objective panel, left of the parameter
         panel.
 
-        The panel stacks two sections, each one objective table with
-        its weights grid beside it: the objective table (the
-        streamflow and solute concentration columns) with the grid of
-        those columns' weights, and the load objective table (the
+        The panel stacks two sections, each one objective table and
+        its weights grid on two tabs of one tab widget: the objective
+        section (the streamflow and solute concentration columns) with
+        the grid of those columns' weights, and the load section (the
         per-solute mass-flux columns) with the grid of the load
-        columns' weights.  Each weights grid mirrors the table next to
-        it — a row of spin boxes per searchable metric, one column per
+        columns' weights.  Each weights grid mirrors its table — a
+        row of spin boxes per searchable metric, one column per
         target, each box holding that term's coefficient in the
         objective sum — so the weights read as the table's own shape
-        rather than as a list of term names.  Keeping each grid beside
-        its table is what holds the panel to the height of the two
-        tables: a reactive transport run with measured streamflow has
-        a selectable cell in every row and column of both tables, and
-        listing those terms one per row would make the panel taller
-        than a screen and push the window past it.  The metric note
-        that used to sit under the table lives in the heading's
+        rather than as a list of term names.  Tabbing the grid behind
+        its table is what holds the panel to the width of the wider
+        of the two pages: a reactive transport run with measured
+        streamflow has a selectable cell in every row and column of
+        both tables, and laying the tables and the grids side by side
+        would drive the panel — and the window — past the screen.
+        The metric note that used to sit under the table lives in the
+        heading's tooltip, and the weights note in the Weights tab's
         tooltip, so the panel stays as small as its contents need to
-        be, and the window's width is driven by the parameter panel
-        instead of the tables.  The load section is hidden while the
-        load table has no columns (a run that reported no load
-        objectives), and a weights grid is hidden while it holds no
-        spin box; `_fit_objective_panel` sizes the panel to the
-        visible blocks only.
+        be.  The load section is hidden while the load table has no
+        columns (a run that reported no load objectives), and a
+        section's Weights tab is hidden while its grid holds no spin
+        box; `_fit_objective_panel` sizes the panel to the visible
+        blocks only.
         """
         self._objective_model: ObjectiveTableModel = ObjectiveTableModel(self)
         self._objective_table: QTableView = self._build_objective_view(
@@ -2973,126 +2988,116 @@ class MainWindow(QMainWindow):
             "concentration."
         )
 
-        # Each section's weights: its heading over its grid, in a
-        # panel that hides as a whole when the grid holds no spin box.
-        # The grids are laid out and rebuilt whenever the objective
-        # tables change (`_rebuild_objective_weights`).
+        # Each section's weights: the grid on its own tab of the
+        # section's tab widget, the tab hiding as a whole when the
+        # grid holds no spin box.  The grids are laid out and rebuilt
+        # whenever the objective tables change
+        # (`_rebuild_objective_weights`).
         weights_note: str = (
             "Each term's coefficient in the weighted objective sum "
             "the line search and calibration maximize; a weight of "
             "5 makes that term count five times as much."
         )
-        self._objective_weights_heading: QLabel = QLabel("<b>Objective weights</b>")
-        self._objective_weights_heading.setToolTip(weights_note)
         self._objective_weights_panel: QWidget = QWidget(self)
         self._objective_weights_grid: QGridLayout = QGridLayout()
         self._build_objective_weights_layout(
             self._objective_weights_panel,
-            self._objective_weights_heading,
             self._objective_weights_grid,
         )
-        self._load_objective_weights_heading: QLabel = QLabel(
-            "<b>Load objective weights</b>"
-        )
-        self._load_objective_weights_heading.setToolTip(weights_note)
         self._load_objective_weights_panel: QWidget = QWidget(self)
         self._load_objective_weights_grid: QGridLayout = QGridLayout()
         self._build_objective_weights_layout(
             self._load_objective_weights_panel,
-            self._load_objective_weights_heading,
             self._load_objective_weights_grid,
         )
 
-        self._objective_row: QWidget = self._build_objective_row(
+        self._objective_tabs: QTabWidget = self._build_objective_section(
             self._objective_table,
             self._objective_weights_panel,
+            weights_note,
         )
-        self._load_objective_row: QWidget = self._build_objective_row(
+        self._load_objective_tabs: QTabWidget = self._build_objective_section(
             self._load_objective_table,
             self._load_objective_weights_panel,
+            weights_note,
         )
 
         layout: QVBoxLayout = QVBoxLayout()
         layout.setContentsMargins(*OBJECTIVE_PANEL_MARGINS)
         layout.setSpacing(OBJECTIVE_PANEL_SPACING)
         layout.addWidget(self._objective_heading)
-        layout.addWidget(self._objective_row)
+        layout.addWidget(self._objective_tabs)
         layout.addWidget(self._load_objective_heading)
-        layout.addWidget(self._load_objective_row)
+        layout.addWidget(self._load_objective_tabs)
         self._objective_panel: QWidget = QWidget(self)
         self._objective_panel.setLayout(layout)
-        # No term is selectable before the first run, so both weights
-        # sections start hidden exactly as `_rebuild_objective_weights`
-        # leaves them for an empty grid: `_fit_objective_panel` counts
-        # a block only for a visible section, and a hidden one
-        # collapses in the layout (with the spacing before it).
-        for heading, panel in (
-            (
-                self._objective_weights_heading,
-                self._objective_weights_panel,
-            ),
-            (
-                self._load_objective_weights_heading,
-                self._load_objective_weights_panel,
-            ),
-        ):
-            heading.setVisible(False)
-            panel.setVisible(False)
+        # No term is selectable before the first run, so both
+        # sections start on their Values tab with the Weights tab
+        # hidden exactly as `_rebuild_objective_weights` leaves them
+        # for an empty grid: `_fit_objective_panel` counts a block
+        # only for a visible section, and a hidden one collapses in
+        # the layout (with the spacing before it).
+        for tabs in (self._objective_tabs, self._load_objective_tabs):
+            tabs.setTabVisible(OBJECTIVE_WEIGHTS_TAB, False)
 
     def _build_objective_weights_layout(
         self,
         panel: QWidget,
-        heading: QLabel,
         grid: QGridLayout,
     ) -> None:
         """
-        Lay out one section's weights panel: its heading over its grid.
+        Lay out one section's weights panel: its grid, alone.
 
         The grid is installed as a sub-layout rather than as its own
-        widget so the panel is the one widget the section shows and
-        hides, and rebuilding the grid (which takes its items out and
-        deletes them) never has to move the heading.
+        widget so the panel stays the one page widget for the section's
+        weights, and rebuilding the grid (which takes its items out and
+        deletes them) never has to move the panel.
 
         Args:
             panel: The panel widget the weights live in.
-            heading: The section's weights heading.
             grid: The grid the weights are laid out in; it has no
                 parent of its own, since the panel's layout owns it.
         """
         layout: QVBoxLayout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(OBJECTIVE_PANEL_SPACING)
-        layout.addWidget(heading, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(grid)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(OBJECTIVE_WEIGHTS_SPACING)
         grid.setVerticalSpacing(OBJECTIVE_WEIGHTS_ROW_SPACING)
 
-    def _build_objective_row(
+    def _build_objective_section(
         self,
         table: QTableView,
         weights_panel: QWidget,
-    ) -> QWidget:
+        weights_note: str,
+    ) -> QTabWidget:
         """
-        Build one objective section's row: its table beside its weights.
+        Build one objective section's tab widget: its values table on
+        one tab, its weights grid on the other.
 
-        Both widgets are top-aligned so the spin boxes start at the
-        same height as the table's own rows.
+        The two pages share one section of the panel, so the section
+        is as wide and as tall as the larger of the two pages rather
+        than the two side by side: a reactive-transport table with
+        its solute target columns no longer competes with the weights
+        grid for the window's width.  The Weights tab carries the
+        weights note as its tooltip in place of the old section
+        heading.
 
         Args:
             table: The section's objective table.
             weights_panel: The section's weights panel.
+            weights_note: The tooltip explaining what the weights do,
+                shown on the Weights tab.
 
         Returns:
-            The row widget holding both, laid out side by side.
+            The section's tab widget, the Values tab first.
         """
-        row: QWidget = QWidget(self)
-        layout: QHBoxLayout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(OBJECTIVE_WEIGHTS_SPACING)
-        layout.addWidget(table, 0, Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(weights_panel, 0, Qt.AlignmentFlag.AlignTop)
-        return row
+        tabs: QTabWidget = QTabWidget(self)
+        tabs.addTab(table, "Values")
+        tabs.addTab(weights_panel, "Weights")
+        tabs.setTabToolTip(OBJECTIVE_WEIGHTS_TAB, weights_note)
+        return tabs
 
     def _build_objective_view(self, model: ObjectiveTableModel) -> QTableView:
         """
@@ -3176,39 +3181,41 @@ class MainWindow(QMainWindow):
         height += sum(table.verticalHeader().sectionSize(r) for r in range(rows))
         return (width, height)
 
-    def _objective_section_block(
-        self,
-        table: QTableView,
-        weights_panel: QWidget,
-    ) -> tuple[int, int]:
+    def _objective_section_block(self, tabs: QTabWidget) -> tuple[int, int]:
         """
-        One objective section's rendered block size: its table, with
-        its weights beside it.
+        One objective section's rendered block size: its tab widget's
+        larger page, plus the pane's chrome.
 
         The section is one row of the panel's stack, so its width is
-        the table's own measured width plus the gap and the weights
-        panel's size hint, and its height is whichever of the two is
-        taller.  A weights panel with no selectable term is hidden and
-        contributes nothing, leaving the section exactly its table:
-        the same collapse `_fit_objective_panel` mirrors for hidden
-        blocks.
+        the wider of its two pages — the values table's own measured
+        width (the wider of the header text and the cell content, see
+        `_objective_table_block`) or the weights panel's size hint —
+        and its height the taller page plus the tab bar's height and
+        the pane's frame on every side.  A section whose Weights tab
+        is hidden (no selectable term) contributes only its values
+        page: the same collapse `_fit_objective_panel` mirrors for
+        hidden blocks.
 
         Args:
-            table: The section's objective table.
-            weights_panel: The section's weights panel.
+            tabs: The section's tab widget.
 
         Returns:
             The section's (width, height).
         """
-        table_width: int
-        table_height: int
-        table_width, table_height = self._objective_table_block(table)
-        if weights_panel.isHidden():
-            return (table_width, table_height)
-        weights_hint: QSize = weights_panel.sizeHint()
+        table: QTableView = cast(QTableView, tabs.widget(OBJECTIVE_VALUES_TAB))
+        weights_panel: QWidget = tabs.widget(OBJECTIVE_WEIGHTS_TAB)
+        width: int
+        height: int
+        width, height = self._objective_table_block(table)
+        if tabs.isTabVisible(OBJECTIVE_WEIGHTS_TAB):
+            weights_hint: QSize = weights_panel.sizeHint()
+            width = max(width, weights_hint.width())
+            height = max(height, weights_hint.height())
         return (
-            table_width + OBJECTIVE_WEIGHTS_SPACING + weights_hint.width(),
-            max(table_height, weights_hint.height()),
+            width + 2 * OBJECTIVE_TABS_PANE_FRAME,
+            height
+            + tabs.tabBar().sizeHint().height()
+            + 2 * OBJECTIVE_TABS_PANE_FRAME,
         )
 
     def _fit_objective_panel(self) -> None:
@@ -3220,11 +3227,11 @@ class MainWindow(QMainWindow):
         (plus the panel's margins) keeps the window's width from
         growing with the tables, and leaves the rest of the row to the
         stretching parameter panel.  Each visible block — a heading, a
-        section row (one objective table with its weights beside it) —
-        contributes its own measurement to `objective_panel_size`; a
-        hidden block (a load section with no columns, an empty weights
-        grid) contributes nothing, matching the layout's own collapse
-        of hidden widgets and their spacing.
+        section (one objective section's tab widget holding its
+        table's and its weights' pages) — contributes its own
+        measurement to `objective_panel_size`; a hidden block (a load
+        section with no columns) contributes nothing, matching the
+        layout's own collapse of hidden widgets and their spacing.
         """
         has_load: bool = self._load_objective_model.columnCount() > 0
         # An empty load table (no measured streamflow, or a
@@ -3232,16 +3239,13 @@ class MainWindow(QMainWindow):
         # hidden widgets and the spacing between them, which is what
         # the block list below mirrors.
         self._load_objective_heading.setVisible(has_load)
-        self._load_objective_row.setVisible(has_load)
+        self._load_objective_tabs.setVisible(has_load)
         blocks: list[tuple[int, int]] = [
             (
                 self._objective_heading.sizeHint().width(),
                 self._objective_heading.sizeHint().height(),
             ),
-            self._objective_section_block(
-                self._objective_table,
-                self._objective_weights_panel,
-            ),
+            self._objective_section_block(self._objective_tabs),
         ]
         if has_load:
             blocks.append(
@@ -3250,16 +3254,11 @@ class MainWindow(QMainWindow):
                     self._load_objective_heading.sizeHint().height(),
                 )
             )
-            blocks.append(
-                self._objective_section_block(
-                    self._load_objective_table,
-                    self._load_objective_weights_panel,
-                )
-            )
-        # Likewise a grid with no selectable term hides its panel, so
-        # the panel's own visibility is what the section's block
-        # mirrors (`QGridLayout` never shrinks its row count, so
-        # counting rows would keep a collapsed grid in the size).
+            blocks.append(self._objective_section_block(self._load_objective_tabs))
+        # Likewise a grid with no selectable term hides its tab, so
+        # the section's block mirrors its tab's visibility
+        # (`QGridLayout` never shrinks its row count, so counting rows
+        # would keep a collapsed grid in the size).
         width, height = objective_panel_size(
             blocks,
             OBJECTIVE_PANEL_MARGINS,
@@ -3540,6 +3539,38 @@ class MainWindow(QMainWindow):
             and np.array_equal(self._current_x(), self._last_run_x)
         )
 
+    def _clear_results_from_other_mode(self) -> None:
+        """
+        Clear the results views when a failed run leaves the
+        previous mode's results on screen.
+
+        A failed run produces no results, so the objective tables,
+        weights, and figures keep showing whichever run last
+        succeeded.  When that run used a different mode than the
+        window is in now, the views describe the wrong model, so
+        they reset to their empty state instead of misleading the
+        user; a same-mode failure leaves them in place.  Clearing
+        the last-run references also stops the finish handler from
+        treating the failed run's parameters as current.
+
+        This is the failure-path counterpart of
+        `_refresh_from_results`, which replaces the views with a
+        successful run's results.
+        """
+        if (
+            self._results is None
+            or self._last_run_mode is None
+            or self._last_run_mode == self._current_mode()
+        ):
+            return
+        self._results = None
+        self._last_run_x = None
+        self._last_run_mode = None
+        self._figure_panel.set_figures([])
+        self._objective_model.set_table(pd.DataFrame())
+        self._load_objective_model.set_table(pd.DataFrame())
+        self._rebuild_objective_weights()
+
     def _update_run_action(self) -> None:
         """
         Sync the run button's enabled state with the window's.
@@ -3716,8 +3747,17 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(
                     self, "Water volume error", str(outcome.exception)
                 )
+            elif isinstance(outcome.exception, RtNumericalError):
+                # The RT failure carries the failing step's full repro
+                # context: offer to save it for notebook debugging.
+                self._offer_rt_failure_save(outcome.exception)
+            # The failed run replaced nothing, so the views still
+            # show the previous run's results; drop them when those
+            # are from a different mode than the window is in now.
+            self._clear_results_from_other_mode()
         elif outcome.results is None:
             self._status("Run failed: the worker reported no results.")
+            self._clear_results_from_other_mode()
         else:
             self._results = outcome.results
             self._last_run_x = completed_x
@@ -3766,6 +3806,58 @@ class MainWindow(QMainWindow):
             and self._auto_run_action.isChecked()
         ):
             self._start_run(self._current_x())
+
+    def _offer_rt_failure_save(self, err: RtNumericalError) -> None:
+        """
+        Offer to save a reactive-transport failure's repro context.
+
+        The model attaches the failing step's full repro context to
+        the exception (``__rt_repro__``); when it is present, a modal
+        dialog offers to write it to a pickle that
+        ``potions.load_rt_failure`` can load in a notebook to debug
+        the failure in isolation.  A failure without a repro context,
+        a declined offer, or a failed write all leave the status
+        line's report of the failure standing.
+
+        Args:
+            err: The ``RtNumericalError`` the run failed with.
+        """
+        repro: object = getattr(err, "__rt_repro__", None)
+        if not isinstance(repro, dict):
+            return
+        zone_name: str = str(repro.get("zone_name", "zone"))
+        step_index: object = repro.get("step_index", 0)
+        summary: str = str(repro.get("summary", err))
+        # The 5-positional-arg form resolves to the stub's two-button
+        # overload, which types the answer as a plain int; the real
+        # QMessageBox returns a StandardButton (an IntFlag), and the
+        # comparison below works for either.
+        answer = QMessageBox.question(
+            self,
+            "Reactive transport failure",
+            f"{summary}\n\nSave the failing state as a pickle to debug it "
+            f"in a notebook with ``potions.load_rt_failure``?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Close,
+            QMessageBox.StandardButton.Close,
+        )
+        if answer != QMessageBox.StandardButton.Save:
+            return
+        default_name: str = f"rt_failure_{zone_name}_step_{step_index}.pkl"
+        path: str = QFileDialog.getSaveFileName(
+            self,
+            "Save reactive-transport failure",
+            default_name,
+            "Pickle files (*.pkl)",
+        )[0]
+        if not path:
+            return
+        try:
+            with open(path, "wb") as fh:
+                pickle.dump(repro, fh)
+        except OSError as save_error:
+            self._status(f"Could not save the failure repro context: {save_error}")
+            return
+        self._status(f"Failure repro context saved to {path}.")
 
     # ==== Gradients ==== #
     def _on_gradients_clicked(self) -> None:
@@ -4082,7 +4174,7 @@ class MainWindow(QMainWindow):
         """
         Rebuild both objective weights grids to the selectable terms.
 
-        Each grid mirrors the objective table beside it: a row per
+        Each grid mirrors its section's objective table: a row per
         metric that table reports with a selectable term, one column
         per target that has one, a row of target labels over them and a
         column of metric labels beside them, so every spin box sits at
@@ -4090,28 +4182,25 @@ class MainWindow(QMainWindow):
         Each box holds its term's coefficient (restored from the stored
         weights, default 1.0).  The grids are rebuilt whenever a
         table's contents change; a grid with no spin box hides its
-        panel and heading, and the panel refits to the blocks that are
-        visible.
+        section's Weights tab, and the panel refits to the blocks that
+        are visible.
         """
         selectable: frozenset[str] = self._selectable_objective_terms()
-        for model, heading, panel, grid in (
+        for model, tabs, grid in (
             (
                 self._objective_model,
-                self._objective_weights_heading,
-                self._objective_weights_panel,
+                self._objective_tabs,
                 self._objective_weights_grid,
             ),
             (
                 self._load_objective_model,
-                self._load_objective_weights_heading,
-                self._load_objective_weights_panel,
+                self._load_objective_tabs,
                 self._load_objective_weights_grid,
             ),
         ):
             self._rebuild_objective_weights_grid(
                 model,
-                heading,
-                panel,
+                tabs,
                 grid,
                 selectable,
             )
@@ -4120,8 +4209,7 @@ class MainWindow(QMainWindow):
     def _rebuild_objective_weights_grid(
         self,
         model: ObjectiveTableModel,
-        heading: QLabel,
-        panel: QWidget,
+        tabs: QTabWidget,
         grid: QGridLayout,
         selectable: frozenset[str],
     ) -> None:
@@ -4137,13 +4225,14 @@ class MainWindow(QMainWindow):
         Args:
             model: The objective table whose rows (metrics) and columns
                 (targets) the grid mirrors.
-            heading: The section's weights heading.
-            panel: The panel the grid is laid out in, whose visibility
-                the section's fit follows.
+            tabs: The section's tab widget, whose Weights tab holds the
+                grid's panel and whose tab visibility the section's fit
+                follows.
             grid: The grid to refill, emptied first.
             selectable: The objective terms selectable now, which is
                 what picks the grid's rows and columns.
         """
+        weights_panel: QWidget = tabs.widget(OBJECTIVE_WEIGHTS_TAB)
         while grid.count() > 0:
             item = grid.takeAt(0)
             widget = item.widget()
@@ -4165,16 +4254,16 @@ class MainWindow(QMainWindow):
         }
         for column, position in column_positions.items():
             target: str = str(model.headerData(column, Qt.Orientation.Horizontal))
-            target_label: QLabel = QLabel(target, panel)
+            target_label: QLabel = QLabel(target, weights_panel)
             target_font: QFont = QFont(target_label.font())
             target_font.setBold(True)
             target_label.setFont(target_font)
             grid.addWidget(target_label, 0, position)
         for row, position in row_positions.items():
             metric: str = str(model.headerData(row, Qt.Orientation.Vertical))
-            grid.addWidget(QLabel(metric, panel), position, 0)
+            grid.addWidget(QLabel(metric, weights_panel), position, 0)
         for row, column, term in terms:
-            spin: QDoubleSpinBox = QDoubleSpinBox(panel)
+            spin: QDoubleSpinBox = QDoubleSpinBox(weights_panel)
             spin.setRange(0.0, 100.0)
             spin.setDecimals(2)
             spin.setSingleStep(1.0)
@@ -4190,9 +4279,7 @@ class MainWindow(QMainWindow):
                 row_positions[row],
                 column_positions[column],
             )
-        has_weights: bool = bool(terms)
-        panel.setVisible(has_weights)
-        heading.setVisible(has_weights)
+        tabs.setTabVisible(OBJECTIVE_WEIGHTS_TAB, bool(terms))
 
     def _on_objective_weight_changed(self, term: str, value: float) -> None:
         """

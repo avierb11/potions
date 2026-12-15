@@ -347,6 +347,7 @@ class RtZone:
         network: ReactionNetwork,
         do_reactions: bool,
         do_speciation: bool,
+        name: str,
         natural_scales: bool = True,
     ) -> RtZone: ...
     def monod_rate(self, chms: np.ndarray) -> np.ndarray: ...
@@ -396,6 +397,7 @@ class RiverZone(RtZone):
         network: ReactionNetwork,
         do_reactions: bool,
         do_speciation: bool,
+        name: str = "river",
         natural_scales: bool = True,
     ) -> RiverZone: ...
 

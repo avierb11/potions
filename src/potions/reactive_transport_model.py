@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable, Sequence
 import numpy as np
 from numpy.typing import NDArray
 from pandas import DataFrame, DatetimeIndex, Series, TimedeltaIndex
-from scipy.optimize import fsolve
+from scipy.optimize import root
 
 from potions.objective_functions import DEFAULT_OBJECTIVE_FUNCTIONS
 from potions.reactive_transport.kinetic_structures import PARAMETERS_PER_MINERAL
@@ -46,28 +46,28 @@ from .core import (
 from .hydro_model import SIM_Q_NAME, HydrologicalModel
 from .result_saving import is_save_enabled, save_rt_run
 
-# A successful fsolve backup must drive the step residual at least this far
+# A successful scipy-LM backup must drive the step residual at least this far
 # down before the backed-up solution is accepted (in absolute terms); a
 # backup that stalls above this is rejected and the run fails with the
 # original solver error.
-FSOLVE_BACKUP_RESIDUAL_MAX: float = 1e-3
+LM_BACKUP_RESIDUAL_MAX: float = 1e-3
 
-# A speciation re-equilibration the internal Newton / LM solve failed to
+# A speciation re-equilibration the internal Newton solve failed to
 # converge (that solver's own target bar is 1e-6) is still accepted, and the
 # model step proceeds, when the best residual reached is at most this
 # (in absolute terms) *and* the state it implies is physically valid; the
-# same bar decides an fsolve re-solve when the internal best falls short of
-# it. A failure that stalls above this in both attempts, or lands on an
+# same bar decides an scipy-LM re-solve when the internal best falls short
+# of it. A failure that stalls above this in both attempts, or lands on an
 # invalid state, is rejected and the run fails with the original solver
 # error. Symmetric with the kinetic backup's
-# ``FSOLVE_BACKUP_RESIDUAL_MAX``.
+# ``LM_BACKUP_RESIDUAL_MAX``.
 SPECIATION_ACCEPT_RESIDUAL_MAX: float = 1e-3
 
-# Common shape of the two fsolve backup entry points: a failed-zone step
+# Common shape of the two scipy-LM backup entry points: a failed-zone step
 # (zone, start state, forcing, step length, typed solver error, step index,
 # verbosity) mapped to the rescued step, or ``None`` when the backup cannot
 # converge to an acceptable solution.
-FsolveBackup = Callable[
+LmBackup = Callable[
     [
         RtZone,
         NDArray[np.float64],
@@ -82,9 +82,9 @@ FsolveBackup = Callable[
 
 
 class SolverBackupWarning(UserWarning):
-    """Warning for a solver rescue (fsolve backup) that could not save a step.
+    """Warning for a solver rescue (scipy-LM backup) that could not save a step.
 
-    Emitted by the fsolve backup entry points and by
+    Emitted by the scipy-LM backup entry points and by
     ``ReactiveTransportModel.step_rt_model`` when a step cannot be accepted
     and the run is about to stop. Each message names the zone, the step
     index, and the specific reason (residual, physical validity, or the
@@ -165,7 +165,7 @@ def validate_derived_species(
     return derived
 
 
-def fsolve_backup_step(
+def lm_backup_step(
     zone: RtZone,
     s_i: NDArray[np.float64],
     d_i: RtForcing,
@@ -174,16 +174,16 @@ def fsolve_backup_step(
     step_index: int,
     verbose: bool,
 ) -> RtStep | None:
-    """Rescue a failed zone step with a ``scipy.optimize.fsolve`` re-solve.
+    """Rescue a failed zone step with a ``scipy.optimize.root`` re-solve.
 
-    The internal Rust Newton / LM chain has already failed for this zone.
+    The internal Rust Newton solve has already failed for this zone.
     This re-solves *only the aqueous block* of the step residual — the same
     system the Rust solver was driving, with the mineral (non-aqueous)
     entries frozen at their initial values — using
-    ``scipy.optimize.fsolve``, a damped least-squares solver with a
-    different convergence strategy, and finalizes the step through
-    ``RtZone.step_with_solution``, the exact same post-solve path as a
-    normal step.
+    ``scipy.optimize.root(method='lm')``, a Levenberg-Marquardt (MINPACK
+    lmdif) solver with a different convergence strategy, and finalizes the
+    step through ``RtZone.step_with_solution``, the exact same post-solve
+    path as a normal step.
 
     The residual is the first ``n_aq`` entries of
     ``zone.residual_function(c_0, x_full, d_i, dt_days)`` with
@@ -194,17 +194,17 @@ def fsolve_backup_step(
     the failed solver reached (``err.best_x``), when finite and dimensioned,
     then the initial aqueous concentrations ``c_0[:n_aq]``.
 
-    Each candidate is evaluated against the backup bar *before* asking
-    fsolve for a re-solve: the backup's acceptance criterion is a residual
-    norm of at most ``FSOLVE_BACKUP_RESIDUAL_MAX``, so a candidate that
-    already satisfies it is accepted directly and fsolve is only invoked
+    Each candidate is evaluated against the backup bar *before* asking the
+    solver for a re-solve: the backup's acceptance criterion is a residual
+    norm of at most ``LM_BACKUP_RESIDUAL_MAX``, so a candidate that
+    already satisfies it is accepted directly and the solver is only invoked
     to *reach* the bar. This matters because the warm-start candidate is
     precisely the failed solver's best iterate — a point the solver itself
-    proved finite and close. An fsolve *result* is accepted on the same
+    proved finite and close. A solver *result* is accepted on the same
     criterion — finite and at or under the bar — without consulting its
-    ``ier`` flag: hybrd reports a nonzero ``ier`` ("xtol too small") for
-    stationary points that already sit at or under the bar, so the flag is
-    diagnostic-only.
+    ``success`` flag: MINPACK lmdif reports non-zero-exit "failure" modes
+    (e.g. an xtol-triggered termination at a stationary point) that still
+    sit at or under the bar, so the flag is diagnostic-only.
 
     Args:
         zone:
@@ -226,8 +226,8 @@ def fsolve_backup_step(
 
     Returns:
         The finalized ``RtStep`` when a candidate (pre-accepted or reached
-        by fsolve) satisfies a residual norm of at most
-        ``FSOLVE_BACKUP_RESIDUAL_MAX``, otherwise ``None``.
+        by the solver) satisfies a residual norm of at most
+        ``LM_BACKUP_RESIDUAL_MAX``, otherwise ``None``.
     """
     n_aq: int = zone.network.num_aqueous_species
     n_spec: int = zone.network.num_species
@@ -235,10 +235,10 @@ def fsolve_backup_step(
     if c_0.shape[0] != n_spec or len(err.last_x) != n_aq:
         # Not the aqueous kinetic block that failed (e.g. a speciation solve,
         # or a state that does not match the network): there is no meaningful
-        # fsolve re-solve for it.
+        # scipy-LM re-solve for it.
         return None
 
-    # The fused residual the Rust Newton / LM solver minimizes: the full
+    # The fused residual the Rust Newton solver minimizes: the full
     # step residual with the mineral entries frozen at their initial values,
     # keeping only the aqueous block.
     frozen_tail: NDArray[np.float64] = c_0[n_aq:]
@@ -259,39 +259,56 @@ def fsolve_backup_step(
 
     x_sol: NDArray[np.float64] | None = None
     for i, x0 in enumerate(candidates):
-        # Evaluate the candidate's residual before spending an fsolve on
+        # Evaluate the candidate's residual before spending a solver call on
         # it: if it already sits under the backup bar, it satisfies the
         # backup's acceptance criterion by itself.
         f0: NDArray[np.float64] = residual(x0)
         f0_max: float = float(np.max(np.abs(f0))) if f0.size else 0.0
-        if bool(np.all(np.isfinite(f0))) and f0_max <= FSOLVE_BACKUP_RESIDUAL_MAX:
+        if bool(np.all(np.isfinite(f0))) and f0_max <= LM_BACKUP_RESIDUAL_MAX:
             x_sol = x0
             if verbose:
                 print(
-                    f"  fsolve backup (zone '{zone.name}', step {step_index}): "
+                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
                     f"candidate {i} pre-accepted with max|f|={f0_max:.3e}"
                 )
             break
 
-        x_try, info, ier, _ = fsolve(residual, x0, full_output=True)
-        f_max: float = float(np.max(np.abs(info["fvec"])))
-        # The acceptance decision never consults fsolve's convergence flag
-        # ``ier`` (hybrd flags a stationary point "xtol too small" even at
-        # or under the bar): finiteness and the residual norm are the
-        # arbiters, the same criterion as the pre-acceptance above and the
-        # one the speciation backup applies.
-        if bool(np.all(np.isfinite(x_try))) and f_max <= FSOLVE_BACKUP_RESIDUAL_MAX:
+        # A scipy exception (e.g. a MINPACK error on a degenerate system)
+        # is treated as a rejected candidate: the backup tier must return
+        # ``None`` rather than propagate — the behavior its predecessor
+        # tier had, and the driver relies on it.
+        try:
+            result = root(residual, x0, method="lm")
+        except Exception as solve_err:
+            if verbose:
+                print(
+                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                    f"candidate {i} rejected (scipy raised "
+                    f"{type(solve_err).__name__}: {solve_err})"
+                )
+            continue
+        x_try: NDArray[np.float64] = np.asarray(result.x, dtype=np.float64)
+        f_try: NDArray[np.float64] = residual(x_try)
+        f_max: float = float(np.max(np.abs(f_try))) if f_try.size else 0.0
+        # The acceptance decision never consults scipy's convergence flag
+        # ``result.success`` (lmdif can flag a stationary point as not
+        # converged even at or under the bar): finiteness and the residual
+        # norm are the arbiters, the same criterion as the pre-acceptance
+        # above and the one the speciation backup applies.
+        if bool(np.all(np.isfinite(x_try))) and f_max <= LM_BACKUP_RESIDUAL_MAX:
             x_sol = x_try
             if verbose:
                 print(
-                    f"  fsolve backup (zone '{zone.name}', step {step_index}): "
-                    f"accepted with max|f|={f_max:.3e} (ier={ier})"
+                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                    f"accepted with max|f|={f_max:.3e} "
+                    f"(success={result.success})"
                 )
             break
         if verbose:
             print(
-                f"  fsolve backup (zone '{zone.name}', step {step_index}): "
-                f"candidate {i} rejected (ier={ier}, max|f|={f_max:.3e})"
+                f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                f"candidate {i} rejected (success={result.success}, "
+                f"max|f|={f_max:.3e})"
             )
 
     if x_sol is None:
@@ -311,7 +328,7 @@ def speciation_conc_valid(
     implies (``eq.conc_func``, i.e. ``10^(N x_free + b)``) are all finite
     and strictly positive. This is the same physical-validity gate the
     internal Rust speciation solve applies to the vector it accepts, and
-    the arbiter the fsolve backup mirrors: a root that satisfies the
+    the arbiter the scipy-LM backup mirrors: a root that satisfies the
     residual bar on a non-physical plateau (an absurd ``x_free`` magnitude
     whose concentrations under/overflow) is rejected.
 
@@ -328,7 +345,7 @@ def speciation_conc_valid(
     return bool(np.all(np.isfinite(concs)) and np.all(concs > 0.0))
 
 
-def fsolve_backup_speciation(
+def lm_backup_speciation(
     zone: RtZone,
     s_i: NDArray[np.float64],
     d_i: RtForcing,
@@ -337,11 +354,11 @@ def fsolve_backup_speciation(
     step_index: int,
     verbose: bool,
 ) -> RtStep | None:
-    """Rescue a failed speciation re-equilibration with an ``fsolve`` re-solve.
+    """Rescue a failed speciation re-equilibration with an scipy-LM re-solve.
 
     The zone's *kinetic* solve succeeded, but its speciation
     re-equilibration (the free-variable solve that restores chemical
-    equilibrium after the reaction step) failed: its Newton / LM chain
+    equilibrium after the reaction step) failed: its Newton solve
     stalled above its own 1e-6 target bar, or converged onto a physically
     invalid plateau. A failed solve whose best residual is within
     ``SPECIATION_ACCEPT_RESIDUAL_MAX`` is accepted as is (the model step
@@ -349,10 +366,10 @@ def fsolve_backup_speciation(
     only spent when the internal best falls short of that bar. It
     re-solves the same free-variable system — residual
     ``c_tot - A g(x_free)`` with the analytic Jacobian — using
-    ``scipy.optimize.fsolve``, a damped least-squares solver with a
-    different convergence strategy, from the failed solver's best iterate,
-    and finalizes the step through ``RtZone.step`` with
-    ``x_free_override``: the accepted vector is re-gated on the same
+    ``scipy.optimize.root(method='lm')``, a Levenberg-Marquardt (MINPACK
+    lmdif) solver with a different convergence strategy, from the failed
+    solver's best iterate, and finalizes the step through ``RtZone.step``
+    with ``x_free_override``: the accepted vector is re-gated on the same
     physical-validity check and the zone's warm-start cache is updated,
     exactly as in a normal step.
 
@@ -364,13 +381,13 @@ def fsolve_backup_speciation(
     the failed solver reached (``err.best_x``), then the warm start it
     actually used (``err.initial_x``), in each case when finite and
     dimensioned. Each candidate is evaluated against the acceptance bar
-    *before* asking fsolve for a re-solve: the acceptance criterion is a
-    residual norm of at most ``SPECIATION_ACCEPT_RESIDUAL_MAX`` *and*
+    *before* asking the solver for a re-solve: the acceptance criterion is
+    a residual norm of at most ``SPECIATION_ACCEPT_RESIDUAL_MAX`` *and*
     physical validity, so a candidate that already satisfies both is
-    accepted directly and fsolve is only invoked to *reach* the bar. The
-    same criterion decides an fsolve result: the solver's convergence flag
-    ``ier`` is never consulted (hybrd flags a stationary point "xtol too
-    small" even at or under the bar). The internal solver's 1e-6 bar
+    accepted directly and the solver is only invoked to *reach* the bar.
+    The same criterion decides a solver result: its ``success`` flag is
+    never consulted (MINPACK lmdif can report non-convergence at a point
+    that already sits at or under the bar). The internal solver's 1e-6 bar
     remains its *target*: a step that meets it never reaches this backup,
     and the 1e-3 acceptance bar only takes over when that target is not
     met.
@@ -396,7 +413,7 @@ def fsolve_backup_speciation(
 
     Returns:
         The finalized ``RtStep`` when a candidate (pre-accepted or reached
-        by fsolve) satisfies the acceptance bar
+        by the solver) satisfies the acceptance bar
         (``SPECIATION_ACCEPT_RESIDUAL_MAX``) and is physically valid,
         otherwise ``None``.
 
@@ -412,7 +429,7 @@ def fsolve_backup_speciation(
     if zone.eq.get_stoich_null_space().shape[1] != n_free:
         # The error payload does not dimension the speciation system (it is
         # a failure from another subsystem, or a malformed payload): there
-        # is no meaningful fsolve re-solve for it.
+        # is no meaningful scipy-LM re-solve for it.
         return None
 
     # The post-reaction concentrations the speciation solve was asked to
@@ -443,12 +460,12 @@ def fsolve_backup_speciation(
     # ``None`` validity means the physical-validity gate was never the
     # deciding check for that candidate (mirroring the acceptance chain's
     # short-circuit order below).
-    last_reject: tuple[int, float, bool | None] | None = None
+    last_reject: tuple[bool, float, bool | None] | None = None
     for i, x0 in enumerate(candidates):
-        # Evaluate the candidate's residual before spending an fsolve on
+        # Evaluate the candidate's residual before spending a solver call on
         # it: if it already sits at or under the acceptance bar and is
         # physically valid, it satisfies the acceptance criterion by
-        # itself — no fsolve is spent. This is how a failed solve that
+        # itself — no solver call is spent. This is how a failed solve that
         # only overshot the internal solver's 1e-6 target bar (still
         # within ``SPECIATION_ACCEPT_RESIDUAL_MAX``) is accepted.
         f0: NDArray[np.float64] = residual(x0)
@@ -461,19 +478,39 @@ def fsolve_backup_speciation(
             x_sol = x0
             if verbose:
                 print(
-                    f"  fsolve backup (zone '{zone.name}', step {step_index}): "
+                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
                     f"candidate {i} pre-accepted with max|f|={f0_max:.3e}"
                 )
             break
 
-        x_try, info, ier, _ = fsolve(
-            residual, x0, fprime=jacobian, full_output=True, maxfev=900
-        )
-        f_max: float = float(np.max(np.abs(info["fvec"])))
-        # The acceptance decision never consults fsolve's convergence flag
-        # ``ier`` (hybrd flags a stationary point "xtol too small" even at
-        # or under the bar): the residual norm and physical validity are
-        # the arbiters, the same criterion as the pre-acceptance above.
+        # A scipy exception (e.g. a MINPACK error on a degenerate Jacobian)
+        # is treated as a rejected candidate: the backup tier must return
+        # ``None`` rather than propagate — the behavior its predecessor
+        # tier had, and the driver relies on it.
+        try:
+            result = root(
+                residual,
+                x0,
+                method="lm",
+                jac=jacobian,
+                options={"maxfev": 900},
+            )
+        except Exception as solve_err:
+            if verbose:
+                print(
+                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                    f"candidate {i} rejected (scipy raised "
+                    f"{type(solve_err).__name__}: {solve_err})"
+                )
+            continue
+        x_try: NDArray[np.float64] = np.asarray(result.x, dtype=np.float64)
+        f_try: NDArray[np.float64] = residual(x_try)
+        f_max: float = float(np.max(np.abs(f_try))) if f_try.size else 0.0
+        # The acceptance decision never consults scipy's convergence flag
+        # ``result.success`` (lmdif can report non-convergence at a point
+        # that already sits at or under the bar): the residual norm and
+        # physical validity are the arbiters, the same criterion as the
+        # pre-acceptance above.
         x_finite: bool = bool(np.all(np.isfinite(x_try)))
         under_bar: bool = bool(
             np.isfinite(f_max) and f_max <= SPECIATION_ACCEPT_RESIDUAL_MAX
@@ -482,39 +519,45 @@ def fsolve_backup_speciation(
             x_sol = x_try
             if verbose:
                 print(
-                    f"  fsolve backup (zone '{zone.name}', step {step_index}): "
-                    f"reached the backup bar with max|f|={f_max:.3e} (ier={ier})"
+                    f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                    f"reached the backup bar with max|f|={f_max:.3e} "
+                    f"(success={result.success})"
                 )
             break
         if not (x_finite and under_bar):
-            last_reject = (ier, f_max, None)
+            last_reject = (bool(result.success), f_max, None)
         else:
-            # fsolve reached a finite point at or under the backup bar:
+            # The solver reached a finite point at or under the backup bar:
             # the physical-validity gate is what rejected this candidate.
-            last_reject = (ier, f_max, speciation_conc_valid(zone.eq, x_try))
+            last_reject = (
+                bool(result.success),
+                f_max,
+                speciation_conc_valid(zone.eq, x_try),
+            )
         if verbose:
             print(
-                f"  fsolve backup (zone '{zone.name}', step {step_index}): "
-                f"candidate {i} rejected (ier={ier}, max|f|={f_max:.3e})"
+                f"  scipy-LM backup (zone '{zone.name}', step {step_index}): "
+                f"candidate {i} rejected (success={result.success}, "
+                f"max|f|={f_max:.3e})"
             )
 
     if x_sol is None:
         if last_reject is not None:
-            ier_r, f_max_r, valid_r = last_reject
+            success_r, f_max_r, valid_r = last_reject
             if valid_r is None:
                 reason = (
                     f"no solution at or under the "
                     f"{SPECIATION_ACCEPT_RESIDUAL_MAX:.0e} acceptance bar "
-                    f"(max|f|={f_max_r:.3e}, ier={ier_r})"
+                    f"(max|f|={f_max_r:.3e}, success={success_r})"
                 )
             else:
                 reason = (
                     f"found at max|f|={f_max_r:.3e} but the solution is "
                     f"physically invalid (non-finite or non-positive "
-                    f"concentration; ier={ier_r})"
+                    f"concentration; success={success_r})"
                 )
             warnings.warn(
-                f"fsolve speciation backup (zone '{zone.name}', "
+                f"scipy-LM speciation backup (zone '{zone.name}', "
                 f"step {step_index}): no acceptable solution: {reason}",
                 SolverBackupWarning,
             )
@@ -769,7 +812,7 @@ class ReactiveTransportModel(HydrologicalModel):
                 network,
                 do_reactions=config_i.do_reactions,
                 do_speciation=config_i.do_speciation,
-                name=name_i,  # type: ignore
+                name=name_i,
             )
             for row, config_i, name_i in zip(
                 params_list,
@@ -891,8 +934,12 @@ class ReactiveTransportModel(HydrologicalModel):
         zone_network = zone.network
 
         try:
+            # The zone-level ``to_array()`` is the argument-free canonical
+            # serialisation (``RtParameters.to_array`` requires an
+            # ``include_minerals`` argument at runtime, so calling it on the
+            # parameters object always failed and silently dropped the array).
             zone_param_array: list[float] = (
-                zone.parameters.to_array().astype(float).tolist()
+                zone.to_array().astype(float).tolist()
             )
         except Exception:
             zone_param_array = []
@@ -908,6 +955,13 @@ class ReactiveTransportModel(HydrologicalModel):
                     "last_f_x": opt.last_f_x,
                     "jacobian": opt.jacobian,
                     "message": opt.message,
+                    # The failing subsystem ("kinetic" / "speciation") and the
+                    # solver's warm-start candidates: the notebook loader
+                    # dispatches on the tag and offers these as initial guesses.
+                    "subsystem": opt.subsystem,
+                    "initial_x": opt.initial_x,
+                    "best_x": opt.best_x,
+                    "best_err": opt.best_err,
                 }
             except Exception:
                 math_info = {"message": str(opt)}
@@ -988,16 +1042,16 @@ class ReactiveTransportModel(HydrologicalModel):
             list[RtStep]: One step per zone, in evaluation order.
 
         Raises:
-            RtNumericalError: If a zone's solve fails in a way the fsolve backup applies
+            RtNumericalError: If a zone's solve fails in a way the scipy-LM backup applies
                 to and the backup does not converge, or fails while finalizing its step.
                 Wraps the solver's `OptimizationError` and attaches the repro context.
-            OptimizationError: If the failing subsystem has no fsolve backup: the
+            OptimizationError: If the failing subsystem has no scipy-LM backup: the
                 solver's own error is re-raised with the repro context attached.
             Exception: Any other failure raised by the sweep, re-raised unchanged after
                 the repro context is attached.
 
         Warns:
-            SolverBackupWarning: Whenever a zone fails, whether or not the fsolve
+            SolverBackupWarning: Whenever a zone fails, whether or not the scipy-LM
                 backup rescues it.
         """
         num_zones: int = len(model)
@@ -1006,12 +1060,12 @@ class ReactiveTransportModel(HydrologicalModel):
 
         # Run the entire per-zone sweep (Gauss-Seidel coupling of each zone's
         # incoming concentration from the upstream zones already solved this
-        # step) in a pure-Rust call, resuming it whenever a zone's Newton /
-        # LM solve fails: a failed kinetic solve has its aqueous block
-        # re-solved with `scipy.optimize.fsolve` (see
-        # `fsolve_backup_step`), a failed speciation re-equilibration has
+        # step) in a pure-Rust call, resuming it whenever a zone's Newton
+        # solve fails: a failed kinetic solve has its aqueous block
+        # re-solved with `scipy.optimize.root(method='lm')` (see
+        # `lm_backup_step`), a failed speciation re-equilibration has
         # its free-variable system re-solved the same way (see
-        # `fsolve_backup_speciation`, dispatched on the `subsystem` tag of
+        # `lm_backup_speciation`, dispatched on the `subsystem` tag of
         # the typed error), and each rescued step is finalized through the
         # normal post-solve path before the sweep is resumed from the next
         # zone. Each resumed call seeds its
@@ -1072,15 +1126,15 @@ class ReactiveTransportModel(HydrologicalModel):
             s_i: NDArray = np.asarray(state[i], dtype=np.float64).copy()
             zone: RtZone = zones[i]
 
-            # Which fsolve backup applies is decided by the `subsystem` tag
-            # on the typed error — the machine-readable discriminator: the
-            # dimension of the failed vector is ambiguous, because on
+            # Which scipy-LM backup applies is decided by the `subsystem`
+            # tag on the typed error — the machine-readable discriminator:
+            # the dimension of the failed vector is ambiguous, because on
             # networks whose speciation null space carries as many free
             # variables as the network has aqueous species, the two failure
             # types are indistinguishable by dimension alone. A speciation
             # failure re-solves the free-variable system
-            # (`fsolve_backup_speciation`); a kinetic failure re-solves the
-            # aqueous block of the step residual (`fsolve_backup_step`).
+            # (`lm_backup_speciation`); a kinetic failure re-solves the
+            # aqueous block of the step residual (`lm_backup_step`).
             # Failures with no recognized tag propagate as before.
             opt_err: OptimizationError | None = (
                 e if isinstance(e, OptimizationError) else None
@@ -1097,19 +1151,19 @@ class ReactiveTransportModel(HydrologicalModel):
             backup_attempted: bool = is_speciation or is_kinetic
             rescued: RtStep | None = None
             if backup_attempted and opt_err is not None:
-                backup: FsolveBackup = (
-                    fsolve_backup_speciation
+                backup: LmBackup = (
+                    lm_backup_speciation
                     if is_speciation
-                    else fsolve_backup_step
+                    else lm_backup_step
                 )
                 try:
                     rescued = backup(
                         zone, s_i, d_i, dt_days, opt_err, step_index, verbose
                     )
                 except Exception as backup_err:
-                    # Finalizing the fsolve-rescued step failed: surface it
-                    # exactly like a direct failure of this zone, with the
-                    # repro context attached, so no raw solver exception
+                    # Finalizing the scipy-LM-rescued step failed: surface
+                    # it exactly like a direct failure of this zone, with
+                    # the repro context attached, so no raw solver exception
                     # ever escapes `step_rt_model`.
                     backup_context = self._failed_repro_context(
                         i, zone, step_index, dt_days, s_i, d_i, backup_err
@@ -1117,7 +1171,7 @@ class ReactiveTransportModel(HydrologicalModel):
                     backup_err.__rt_repro__ = backup_context  # type: ignore[attr-defined]
                     warnings.warn(
                         f"Failed on zone {i} ('{zone.name}') step {step_index} "
-                        f"during fsolve backup finalization: "
+                        f"during scipy-LM backup finalization: "
                         f"exception: {type(backup_err).__name__}: {backup_err}",
                         SolverBackupWarning,
                     )
@@ -1138,7 +1192,7 @@ class ReactiveTransportModel(HydrologicalModel):
                     raise
 
             if rescued is not None:
-                # The internal Newton / LM chain stalled but the fsolve backup
+                # The internal Newton solve stalled but the scipy-LM backup
                 # produced an acceptable step: use it and continue the run. A
                 # rescued step is normal operation, not a failure, so it is
                 # reported only in verbose runs; the user is notified (with a
@@ -1146,14 +1200,14 @@ class ReactiveTransportModel(HydrologicalModel):
                 if verbose:
                     if is_speciation:
                         print(
-                            f"Newton/LM speciation solve failed on zone {i} "
-                            f"('{zone.name}') step {step_index} ({e}); the fsolve "
+                            f"Newton speciation solve failed on zone {i} "
+                            f"('{zone.name}') step {step_index} ({e}); the scipy-LM "
                             f"backup solution is used instead and the run continues."
                         )
                     else:
                         print(
-                            f"Newton/LM kinetic solve failed on zone {i} "
-                            f"('{zone.name}') step {step_index} ({e}); the fsolve "
+                            f"Newton kinetic solve failed on zone {i} "
+                            f"('{zone.name}') step {step_index} ({e}); the scipy-LM "
                             f"backup solution is used instead and the run continues."
                         )
                 all_steps.append(rescued)
@@ -1179,20 +1233,20 @@ class ReactiveTransportModel(HydrologicalModel):
             if backup_attempted:
                 if is_speciation:
                     warnings.warn(
-                        f"the fsolve backup also failed to converge for "
+                        f"the scipy-LM backup also failed to converge for "
                         f"the speciation re-equilibration of zone {i} "
                         f"('{zone.name}') step {step_index}; the run stops.",
                         SolverBackupWarning,
                     )
                 else:
                     warnings.warn(
-                        f"the fsolve backup also failed to converge for "
+                        f"the scipy-LM backup also failed to converge for "
                         f"zone {i} ('{zone.name}') step {step_index}; the run stops.",
                         SolverBackupWarning,
                     )
 
             if isinstance(e, OptimizationError):
-                # A solver (Newton / Levenberg-Marquardt) failure: the Rust
+                # A solver (Newton) failure: the Rust
                 # `OptimizationError` message already carries the iteration,
                 # residual, offending vector and Jacobian diagnostics. Wrap and
                 # attach the full repro context as well.

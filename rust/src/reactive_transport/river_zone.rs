@@ -6,7 +6,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
     common_types::{MiscData, RtForcing, RtStep, ZERO_CONC},
-    math::find_root_multi_analytic_fused_then_lm,
+    math::find_root_multi_analytic_fused,
     molar, molar_per_time, moles, moles_per_time,
     reactive_transport::{
         kinetic_structures::{
@@ -386,11 +386,12 @@ impl RiverZone {
             (res_aq, jac_aq)
         };
 
-        // Newton's method with the fused (single-evaluation) residual + analytic
-        // Jacobian over the aqueous block only, falling back to
-        // Levenberg-Marquardt (using the fused analytic Jacobian) resumed from
-        // Newton's best iterate.
-        let sol_aq = find_root_multi_analytic_fused_then_lm(
+        // Newton's method with the fused (single-evaluation) residual +
+        // analytic Jacobian over the aqueous block only. If it fails to
+        // converge, the typed `OptimizationError` propagates to the caller
+        // (the river zone has no Python backup tier of its own; direct
+        // callers receive the error with Newton's best iterate attached).
+        let sol_aq = find_root_multi_analytic_fused(
             &fused,
             c_0_arr.slice(s![0..num_aq]).to_owned(),
             verbose,

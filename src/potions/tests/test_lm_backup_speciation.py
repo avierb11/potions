@@ -1,12 +1,12 @@
-"""Tests for the fsolve backup of the speciation re-equilibration.
+"""Tests for the scipy-LM backup of the speciation re-equilibration.
 
-When the internal Newton / LM speciation solve (the free-variable system
+When the internal Newton speciation solve (the free-variable system
 that restores chemical equilibrium after a zone's kinetic step) fails,
 the Python driver re-solves the same residual with
-``scipy.optimize.fsolve`` (``fsolve_backup_speciation``) and finalizes
-the step through ``RtZone.step`` with ``x_free_override``, mirroring the
-existing kinetic-step backup. This module covers, without running a full
-model:
+``scipy.optimize.root(method='lm')`` (``lm_backup_speciation``) and
+finalizes the step through ``RtZone.step`` with ``x_free_override``,
+mirroring the existing kinetic-step backup. This module covers, without
+running a full model:
 
 * the ``subsystem`` tag on the typed error that dispatches speciation vs
   kinetic failures (the two are indistinguishable by failed-vector
@@ -15,10 +15,10 @@ model:
 * bit-identical parity of the ``x_free_override`` finalization path
   against the internal solve, and of the explicit ``None`` (default)
   path;
-* the backup's acceptance logic: pre-accepted candidates (fsolve never
-  called), the residual-bar and physical-validity arbiters (fsolve's
-  convergence flag is diagnostic-only and never decides acceptance),
-  fsolve rejections (non-finite solution, stalled above the residual
+* the backup's acceptance logic: pre-accepted candidates (the solver
+  never called), the residual-bar and physical-validity arbiters (the
+  ``success`` flag is diagnostic-only and never decides acceptance),
+  solver rejections (non-finite solution, stalled above the residual
   bar), and mis-dimensioned error payloads;
 * the ``SolverBackupWarning`` emitted when the backup gives up (a real
   ``warnings`` warning, so batch and calibration scripts can silence it),
@@ -28,6 +28,7 @@ model:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import NoReturn
 
 import numpy as np
@@ -51,7 +52,7 @@ from ..reactive_transport.common_networks import get_carbon_network
 from ..reactive_transport_model import (
     SPECIATION_ACCEPT_RESIDUAL_MAX,
     SolverBackupWarning,
-    fsolve_backup_speciation,
+    lm_backup_speciation,
 )
 
 # One entry per network species, in network order:
@@ -179,7 +180,7 @@ def near_miss_x(zone: RtZone, d: RtForcing) -> NDArray[np.float64]:
 def test_speciation_failure_is_tagged_speciation() -> None:
     """A speciation solve whose target totals sit far outside the bounded
     box (all species at 1e300, i.e. ~300 log10 decades beyond what any
-    in-box free-variable vector can reproduce) exhausts the Newton / LM
+    in-box free-variable vector can reproduce) exhausts the Newton
     budget and fails with a typed ``OptimizationError`` tagged
     ``subsystem="speciation"`` — the discriminator the driver uses to
     route the failure to the speciation backup."""
@@ -191,7 +192,7 @@ def test_speciation_failure_is_tagged_speciation() -> None:
     err = excinfo.value
     assert isinstance(err, OptimizationError)
     assert err.subsystem == "speciation"
-    assert "Levenberg-Marquardt" in str(err)
+    assert "Newton" in str(err)
     assert len(err.last_x) == n_free
 
 
@@ -263,14 +264,14 @@ def test_explicit_none_override_matches_normal_step() -> None:
         )
 
 
-# ===================== fsolve_backup_speciation ===================== #
-def test_backup_preaccepts_candidate_root_without_fsolve(
+# ===================== lm_backup_speciation ===================== #
+def test_backup_preaccepts_candidate_root_without_solver(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A candidate (the failed solver's best iterate) that already
     satisfies the acceptance bar (residual at most
     ``SPECIATION_ACCEPT_RESIDUAL_MAX``, physically valid) is accepted
-    directly: fsolve is never spent on it (a raising stand-in proves
+    directly: the solver is never spent on it (a raising stand-in proves
     this), and the finalized step matches a fresh zone's internal
     solve."""
     zone = make_zone()
@@ -278,12 +279,12 @@ def test_backup_preaccepts_candidate_root_without_fsolve(
     _c_after_rt, x_root = x_root_for(zone, d)
     err = fake_optimization_error(best_x=list(x_root))
 
-    def fsolve_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
-        raise AssertionError("fsolve must not be called for a pre-accepted candidate")
+    def root_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("the solver must not be called for a pre-accepted candidate")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", fsolve_must_not_run)
+    monkeypatch.setattr(reactive_transport_model, "root", root_must_not_run)
 
-    rescued = fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
+    rescued = lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
 
     assert rescued is not None
     reference = make_zone().step(C0, d, DT_DAYS)
@@ -297,29 +298,29 @@ def test_backup_preaccepts_candidate_root_without_fsolve(
         )
 
 
-def test_backup_preaccepts_near_miss_without_fsolve(
+def test_backup_preaccepts_near_miss_without_solver(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed solve whose best iterate sits strictly above the internal
     solver's 1e-6 target bar but at or under the acceptance bar
     (``SPECIATION_ACCEPT_RESIDUAL_MAX``, 1e-3), and is physically valid,
-    is accepted directly: fsolve is never spent on it (a raising stand-in
-    proves this) and the step is finalized from the best iterate through
-    the ``x_free_override`` path. This is the relaxed-acceptance behavior
-    that turns a stalled-but-close speciation into an accepted model step
-    instead of a run failure; under the former 1e-6 bar this exact
-    iterate would have been rejected and the run stopped."""
+    is accepted directly: the solver is never spent on it (a raising
+    stand-in proves this) and the step is finalized from the best iterate
+    through the ``x_free_override`` path. This is the relaxed-acceptance
+    behavior that turns a stalled-but-close speciation into an accepted
+    model step instead of a run failure; under the former 1e-6 bar this
+    exact iterate would have been rejected and the run stopped."""
     zone = make_zone()
     d = forcing(np.zeros(len(C0)))
     x_near = near_miss_x(zone, d)
 
-    def fsolve_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
-        raise AssertionError("fsolve must not be called for a pre-accepted candidate")
+    def root_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("the solver must not be called for a pre-accepted candidate")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", fsolve_must_not_run)
+    monkeypatch.setattr(reactive_transport_model, "root", root_must_not_run)
 
     err = fake_optimization_error(best_x=list(x_near))
-    rescued = fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
+    rescued = lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
 
     assert rescued is not None
     # The adopted state is the near-miss iterate itself, not a re-solved
@@ -356,10 +357,10 @@ def test_backup_preaccepts_near_miss_without_fsolve(
     )
 
 
-def test_backup_rejects_failed_fsolve(
+def test_backup_rejects_failed_backup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An fsolve result that is non-finite, or that stalls above the
+    """A scipy-LM result that is non-finite, or that stalls above the
     residual bar, is not used: the backup returns ``None`` so the driver
     stops the run with the original failure. The candidate (7.0 per free
     variable) is finite and well-dimensioned but far from a root, so both
@@ -370,35 +371,34 @@ def test_backup_rejects_failed_fsolve(
     err = fake_optimization_error(best_x=[7.0] * n_free)
 
     def nan_solution(
-        _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        return np.full(n_free, np.nan), {"fvec": np.zeros(n_free)}, 1, "converged"
+        _func: object, _x0: NDArray[np.float64], **_kwargs: object
+    ) -> SimpleNamespace:
+        return SimpleNamespace(x=np.full(n_free, np.nan), success=True, message="converged")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", nan_solution)
-    assert fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
+    monkeypatch.setattr(reactive_transport_model, "root", nan_solution)
+    assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
     def above_bar(
-        _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        stalled: NDArray[np.float64] = (
-            SPECIATION_ACCEPT_RESIDUAL_MAX * 10.0 * np.ones(n_free)
+        _func: object, _x0: NDArray[np.float64], **_kwargs: object
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            x=np.full(n_free, 7.0), success=False, message="stalled above the bar"
         )
-        return np.full(n_free, 7.0), {"fvec": stalled}, 1, "stalled above the bar"
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", above_bar)
-    assert fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
+    monkeypatch.setattr(reactive_transport_model, "root", above_bar)
+    assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
 
-def test_backup_accepts_under_bar_root_regardless_of_ier(
+def test_backup_accepts_under_bar_root_regardless_of_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The acceptance decision never consults fsolve's convergence flag:
-    a result at or under the acceptance bar with a physically valid root
-    is accepted whatever ``ier`` fsolve reported, covering the
-    real-world case where hybrd reports ``ier=5`` ("xtol too small" at a
-    stationary point) for an iterate already at or under the bar. The
-    root returned here is the zone's true free-variable root, so the
-    finalized step matches a fresh zone's internal solve."""
+    """The acceptance decision never consults the solver's convergence
+    flag: a result at or under the acceptance bar with a physically valid
+    root is accepted whatever ``success`` it reported, covering the
+    real-world case where MINPACK lmdif reports non-convergence ("xtol
+    too small" at a stationary point) for an iterate already at or under
+    the bar. The root returned here is the zone's true free-variable
+    root, so the finalized step matches a fresh zone's internal solve."""
     zone = make_zone()
     d = forcing(np.zeros(len(C0)))
     _c_after_rt, x_root = x_root_for(zone, d)
@@ -406,17 +406,15 @@ def test_backup_accepts_under_bar_root_regardless_of_ier(
     err = fake_optimization_error(best_x=[7.0] * n_free)
 
     rescued: RtStep | None = None
-    for ier in (0, 5):
+    for success in (True, False):
 
         def stalled_at_bar(
-            _func: object,
-            x0: NDArray[np.float64],
-            **_kwargs: object,
-        ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-            return x_root.copy(), {"fvec": np.zeros(n_free)}, ier, "at the bar"
+            _func: object, _x0: NDArray[np.float64], **_kwargs: object
+        ) -> SimpleNamespace:
+            return SimpleNamespace(x=x_root.copy(), success=success, message="at the bar")
 
-        monkeypatch.setattr(reactive_transport_model, "fsolve", stalled_at_bar)
-        rescued = fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
+        monkeypatch.setattr(reactive_transport_model, "root", stalled_at_bar)
+        rescued = lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False)
         assert rescued is not None
 
     reference = make_zone().step(C0, d, DT_DAYS)
@@ -433,11 +431,11 @@ def test_backup_accepts_under_bar_root_regardless_of_ier(
 def test_backup_rejects_converged_but_invalid_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The physical-validity check is the arbiter: a candidate and an
-    fsolve result that meet the residual bar but imply non-finite or
+    """The physical-validity check is the arbiter: a candidate and a
+    solver result that meet the residual bar but imply non-finite or
     non-positive concentrations are rejected (the backup returns
-    ``None``) no matter how cleanly fsolve converges — the same gate the
-    internal solve and the ``x_free_override`` finalization apply."""
+    ``None``) no matter how cleanly the solver converges — the same gate
+    the internal solve and the ``x_free_override`` finalization apply."""
     zone = make_zone()
     d = forcing(np.zeros(len(C0)))
     _c_after_rt, x_root = x_root_for(zone, d)
@@ -455,12 +453,12 @@ def test_backup_rejects_converged_but_invalid_candidate(
 
     def converged(
         _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        return x0.copy(), {"fvec": np.zeros(n_free)}, 1, "converged"
+    ) -> SimpleNamespace:
+        return SimpleNamespace(x=np.asarray(x0).copy(), success=True, message="converged")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", converged)
+    monkeypatch.setattr(reactive_transport_model, "root", converged)
 
-    assert fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
+    assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
 
 def test_backup_rejects_misdimensioned_error_payload(
@@ -469,18 +467,18 @@ def test_backup_rejects_misdimensioned_error_payload(
     """An error payload whose failed vector does not dimension the
     speciation system (``n_free + 2`` here) cannot be re-solved: the
     backup returns ``None`` before it spends any work on the zone
-    (fsolve never called)."""
+    (the solver is never called)."""
     zone = make_zone()
     n_free: int = zone.eq.get_stoich_null_space().shape[1]
     d = forcing(np.zeros(len(C0)))
     err = fake_optimization_error(best_x=[7.0] * (n_free + 2))
 
-    def fsolve_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
-        raise AssertionError("fsolve must not be called for a mis-dimensioned payload")
+    def root_must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("the solver must not be called for a mis-dimensioned payload")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", fsolve_must_not_run)
+    monkeypatch.setattr(reactive_transport_model, "root", root_must_not_run)
 
-    assert fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
+    assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
 
 
 # ===================== warning emission ===================== #
@@ -500,14 +498,14 @@ def test_rejection_emits_solver_backup_warning(
     err = fake_optimization_error(best_x=[7.0] * n_free)
 
     def nan_solution(
-        _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        return np.full(n_free, np.nan), {"fvec": np.zeros(n_free)}, 1, "converged"
+        _func: object, _x0: NDArray[np.float64], **_kwargs: object
+    ) -> SimpleNamespace:
+        return SimpleNamespace(x=np.full(n_free, np.nan), success=True, message="converged")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", nan_solution)
+    monkeypatch.setattr(reactive_transport_model, "root", nan_solution)
 
     with pytest.warns(SolverBackupWarning) as record:
-        assert fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 37, False) is None
+        assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 37, False) is None
     assert len(record) == 1
     message: str = str(record[0].message)
     assert "zone 'speciation_backup_zone'" in message
@@ -519,9 +517,9 @@ def test_rejection_warning_carries_rejection_reason(
 ) -> None:
     """The ``SolverBackupWarning`` message carries *why* the final
     candidate was rejected, not merely that the backup failed: here
-    fsolve reaches a point at or under the residual bar, so the deciding
-    check is the physical-validity gate, and the reason in the message
-    names that gate (with the residual the candidate reached)."""
+    the solver reaches a point at or under the residual bar, so the
+    deciding check is the physical-validity gate, and the reason in the
+    message names that gate (with the residual the candidate reached)."""
     zone = make_zone()
     d = forcing(np.zeros(len(C0)))
     _c_after_rt, x_root = x_root_for(zone, d)
@@ -539,13 +537,13 @@ def test_rejection_warning_carries_rejection_reason(
 
     def converged(
         _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        return x0.copy(), {"fvec": np.zeros(n_free)}, 1, "converged"
+    ) -> SimpleNamespace:
+        return SimpleNamespace(x=np.asarray(x0).copy(), success=True, message="converged")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", converged)
+    monkeypatch.setattr(reactive_transport_model, "root", converged)
 
     with pytest.warns(SolverBackupWarning) as record:
-        assert fsolve_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
+        assert lm_backup_speciation(zone, C0, d, DT_DAYS, err, 0, False) is None
     assert len(record) == 1
     message: str = str(record[0].message)
     assert "no acceptable solution" in message

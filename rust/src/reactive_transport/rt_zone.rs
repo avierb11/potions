@@ -7,7 +7,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use crate::{
     common_types::{MiscData, RtForcing, RtStep, ZERO_CONC},
     math::{
-        find_root_multi_analytic_fused_then_lm, invalid_state_error, max_abs, tag_subsystem,
+        find_root_multi_analytic_fused, invalid_state_error, max_abs, tag_subsystem,
         OptimizerState, MULTI_TOL_BACKUP,
     },
     molar, molar_per_time, moles, moles_per_time,
@@ -35,7 +35,7 @@ use crate::{
 /// remain fatal.
 ///
 /// The bar sits at 1e-4 rather than the ~2e-6 the internal-solve excursions
-/// alone require so that a *fsolve-backup candidate* — vetted by the Python
+/// alone require so that a *scipy-LM-backup candidate* — vetted by the Python
 /// machinery at its own 1e-3 residual tier — is not rejected here before the
 /// rescue completion can even run: at the East River near-dry knife-edge the
 /// converged backup candidates leave excursions of ~1e-5 (e.g. Ca++ = -6e-6),
@@ -360,8 +360,7 @@ impl RtZone {
         // Fused narrow residual + analytic Jacobian: rebuild the full-width
         // concentration (aqueous guess + frozen non-aqueous tail), evaluate the
         // shared full-width kernel once per Newton iteration, and keep only the
-        // aqueous block of the residual / Jacobian. Falls back to
-        // Levenberg-Marquardt only on non-convergence, as before.
+        // aqueous block of the residual / Jacobian.
         let fused = |c_aq: &Array1<molar>| {
             let mut vf: Vec<f64> = Vec::with_capacity(num_spec);
             vf.extend_from_slice(c_aq.as_slice().unwrap());
@@ -392,20 +391,20 @@ impl RtZone {
         // block only. This is much faster than the finite-difference version
         // (each iteration needs a single fused residual + Jacobian) and smaller
         // than the full-width system since the non-aqueous rows are identically
-        // zero. If it fails to converge, fall back to Levenberg-Marquardt
-        // (itself using the fused analytic Jacobian) resumed from Newton's best
-        // iterate.
-        let sol_aq = match find_root_multi_analytic_fused_then_lm(
+        // zero. If it fails to converge, the typed `OptimizationError` (which
+        // carries Newton's best iterate) propagates to the Python driver,
+        // which runs its scipy-LM backup tier warm-started from `best_x`.
+        let sol_aq = match find_root_multi_analytic_fused(
             &fused,
             c_0_full.slice(s![0..num_aq]).to_owned(),
             verbose,
         ) {
             Ok(x) => x,
-            // The shared Newton / LM chain does not know which subsystem it
-            // is serving (its message carries only the hard-coded
-            // "reactive-transport" label). Tag the error at this boundary so
-            // the Python driver can route the fsolve backup to the kinetic
-            // sub-problem via `err.subsystem`.
+            // The Newton solve does not know which subsystem it is serving
+            // (its message carries only the hard-coded "reactive-transport"
+            // label). Tag the error at this boundary so the Python driver can
+            // route the scipy-LM backup to the kinetic sub-problem via
+            // `err.subsystem`.
             Err(e) => return Err(tag_subsystem(e, "kinetic")),
         };
 
@@ -422,14 +421,15 @@ impl RtZone {
     /// `run_zone_steps` driver consumes; the public `step` pymethod simply
     /// wraps this result into a `RtStep` for backwards compatibility.
     ///
-    /// The Newton / LM kinetic solve runs here; all post-solve bookkeeping
+    /// The Newton kinetic solve runs here; all post-solve bookkeeping
     /// happens in [`Self::finish_step_internal`].
     ///
     /// `x_free_override` is `None` on the normal path. When the speciation
-    /// re-equilibration has failed and the Python-side `scipy.optimize.fsolve`
-    /// backup has converged its own free-variable vector, `step` passes it
-    /// here and the speciation branch adopts it directly (gated on the same
-    /// physical-validity check as the internal solve).
+    /// re-equilibration has failed and the Python-side scipy-LM backup
+    /// (`scipy.optimize.root(method='lm')`) has converged its own
+    /// free-variable vector, `step` passes it here and the speciation branch
+    /// adopts it directly (gated on the same physical-validity check as the
+    /// internal solve).
     pub fn step_internal(
         &self,
         c_0: &Array1<f64>,
@@ -469,9 +469,8 @@ impl RtZone {
     /// The post-solve half of [`Self::step_internal`]: speciation
     /// re-equilibration, then the mass / flux bookkeeping that produces
     /// [`StepResultAll`]. `step_internal` feeds it the state from the
-    /// internal Newton / LM kinetic solve, while the `step_with_solution`
-    /// pymethod feeds it a state solved elsewhere (the
-    /// `scipy.optimize.fsolve` backup in
+    /// internal Newton kinetic solve, while the `step_with_solution`
+    /// pymethod feeds it a state solved elsewhere (the scipy-LM backup in
     /// `ReactiveTransportModel.step_rt_model`), so every finalized step
     /// passes through exactly this one post-solve path.
     ///
@@ -481,13 +480,13 @@ impl RtZone {
     ///
     /// `x_free_override` is `None` on the normal path and on
     /// `step_with_solution`. When the speciation re-equilibration itself
-    /// failed and the Python-side fsolve backup converged its own
+    /// failed and the Python-side scipy-LM backup converged its own
     /// free-variable vector, `step` passes it here: the speciation branch
     /// then adopts the vector directly (gated on the same physical-validity
     /// check as the internal solve) instead of re-solving.
     ///
     /// `backup_tol` is `Some(MULTI_TOL_BACKUP)` only on the `step_with_solution`
-    /// rescue-completion path: the fsolve backup reached a kinetic candidate
+    /// rescue-completion path: the scipy-LM backup reached a kinetic candidate
     /// Python vetted at its own 1e-3 tier, and the speciation re-solve that
     /// finalizes such a state starts from a stalled basin where the normal
     /// 1e-6 bar is not reachable — the completion solve may then accept its
@@ -574,7 +573,7 @@ impl RtZone {
                     (*c_after_rt).clone()
                 } else if let Some(x_override) = x_free_override {
                     // The internal speciation solve failed and the Python-side
-                    // fsolve backup converged its own free-variable vector:
+                    // scipy-LM backup converged its own free-variable vector:
                     // adopt it directly. Gate it on the same physical-validity
                     // check the internal solve applies, so a non-finite /
                     // non-positive "solution" is rejected with a typed
@@ -926,11 +925,12 @@ impl RtZone {
     ///
     /// Runs the exact same post-solve path as [`Self::step`] (speciation
     /// re-equilibration, mass / flux bookkeeping, outgoing lateral / vertical
-    /// mass) but skips the internal Newton / LM kinetic solve: the caller
-    /// supplies `c_after_rt`, the full post-reaction concentration vector it
-    /// has already solved. `ReactiveTransportModel.step_rt_model` uses this
-    /// to rescue a step whose Newton / LM chain stalled, by re-solving the
-    /// aqueous block with `scipy.optimize.fsolve`.
+    /// mass) but skips the internal Newton kinetic solve: the caller supplies
+    /// `c_after_rt`, the full post-reaction concentration vector it has
+    /// already solved. `ReactiveTransportModel.step_rt_model` uses this to
+    /// rescue a step whose Newton solve stalled, by re-solving the aqueous
+    /// block with the Python scipy-LM backup tier
+    /// (`scipy.optimize.root(method='lm')`).
     ///
     /// `c_0` must be the initial state the failed solve started from, and
     /// `d` the same forcing (in particular the incoming concentration the
@@ -1107,7 +1107,7 @@ impl RtZone {
 ///   with `s'/s = sigmoid(chms_j/δ)/s(chms_j)`: bit-identical to the
 ///   historical `1/chms_j` for every chms_j ≥ 1e-25, and smoothly decaying
 ///   through zero on the non-physical side of the zero plane (the historical
-///   form jumped 0 → 1/chms_j there, a kink that stalled Newton / LM).
+///   form jumped 0 → 1/chms_j there, a kink that stalled Newton).
 ///
 /// Only the aqueous rows `r < num_aq` are non-empty (the mineral/exchange rows of
 /// the ODE are fixed at zero, so their Jacobian rows are zero).
@@ -1306,7 +1306,7 @@ where
             // state (c_j ≥ 1e-25) this is bit-identical to the old 1/c_j
             // form; on the non-physical side it decays smoothly through the
             // zero plane instead of jumping 0 → 1/c_j, which removes the
-            // kink that stalled Newton / LM at zero-concentration planes.
+            // kink that stalled Newton at zero-concentration planes.
             let rel_j: f64 = rel_dsc[jidx];
             let dts = d_i * dep_np[(i, jidx)] * rel_j * (1.0 - q_i / k_i)
                 - d_i * q_i * stoich_np[(i, jidx)] * rel_j / k_i;

@@ -68,6 +68,8 @@ __all__ = [
     "HydrologyNumericalError",
     "OptimizationError",
     "SolverBackupWarning",
+    "RtFailure",
+    "load_rt_failure",
     # River things
     "RiverDimensions",
     "RiverParameters",
@@ -229,6 +231,7 @@ from .reactive_transport import (
 )
 from .utils import objective_function, RtNumericalError, HydrologyNumericalError
 from .reactive_transport_model import SolverBackupWarning
+from .rt_failure import RtFailure, load_rt_failure
 
 from .math import (
     find_root_multi,

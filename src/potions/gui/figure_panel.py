@@ -471,9 +471,11 @@ class FigurePanel:
         the way a freshly built canvas would state it (dpi, the
         construction-time stamp, and the high-dpi rescale the canvas
         constructor would have applied), assigned to the canvas, and
-        queued for a redraw.  The raised page does not move — the
-        docks are untouched — and the *View* toggles keep mirroring
-        the same docks.
+        restated at the canvas's current pixel size through the
+        canvas's resize handling, so the swapped-in figure fills its
+        dock exactly like a freshly built one.  The raised page does
+        not move — the docks are untouched — and the *View* toggles
+        keep mirroring the same docks.
 
         Args:
             figures: The (page title, figure) pairs, in page order,
@@ -496,10 +498,24 @@ class FigurePanel:
                     ratio * CANVAS_DPI, forward=False
                 )
             # The canvas class is untyped source inside the py.typed
-            # matplotlib package, so the redraw call carries a
+            # matplotlib package, so the resize call carries a
             # type-ignore.
             canvas.figure = fig
-            canvas.draw_idle()  # type: ignore[no-untyped-call]
+            # The incoming figure carries the builder's fixed
+            # figsize, and the canvas's resize handling — the only
+            # code that syncs a figure's size to the widget's pixel
+            # size — does not run for an in-place swap, because the
+            # widget did not resize.  Restate the canvas at its
+            # current size so the swapped-in figure fills the dock
+            # exactly like a freshly built one: the size sync, the
+            # redraw, and the visible canvas's below-axes legend
+            # relayout all ride the same path a real resize takes.
+            # The synthetic event is inert for the widget itself
+            # (matplotlib uses the same pattern for its pixel-ratio
+            # updates).
+            canvas.resizeEvent(  # type: ignore[no-untyped-call]
+                QResizeEvent(canvas.size(), canvas.size())
+            )
 
     def _remove_docks(self) -> None:
         """Take every figure dock out of the window and delete it."""

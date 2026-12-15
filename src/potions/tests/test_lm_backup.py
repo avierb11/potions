@@ -1,18 +1,18 @@
-"""Tests for the typed ``OptimizationError`` and the ``scipy.optimize.fsolve``
-kinetic-solve backup path.
+"""Tests for the typed ``OptimizationError`` and the ``scipy.optimize.root``
+(method ``'lm'``) kinetic-solve backup path.
 
 Covers:
 
-* a failed Rust Newton / LM solve raising a *typed* ``OptimizationError``
+* a failed Rust Newton solve raising a *typed* ``OptimizationError``
   (``isinstance`` match) with the ``best_x`` / ``best_err`` diagnostics
   populated, which the Python driver relies on;
 * ``RtZone.step_with_solution`` finalizing an externally computed
   post-reaction state identically to ``RtZone.step``;
-* ``fsolve_backup_step`` rescuing a zone whose kinetic solve failed and
+* ``lm_backup_step`` rescuing a zone whose kinetic solve failed and
   refusing to re-solve failures that are not the aqueous kinetic block
-  (dimension mismatch) or whose fsolve result does not meet the acceptance
-  checks (stalled above the residual bar, non-finite vector; fsolve's
-  ``ier`` flag is diagnostic-only and never decides acceptance);
+  (dimension mismatch) or whose scipy-LM result does not meet the
+  acceptance checks (stalled above the residual bar, non-finite vector;
+  the ``success`` flag is diagnostic-only and never decides acceptance);
 * ``run_zone_steps`` resume semantics: the ``start`` /
   ``lat_mass_init`` / ``vert_mass_init`` parameters reproduce an
   uninterrupted sweep, and invalid resume requests fail with a
@@ -20,6 +20,8 @@ Covers:
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -40,8 +42,8 @@ from ..core import (
 )
 from ..reactive_transport.common_networks import get_carbon_network
 from ..reactive_transport_model import (
-    FSOLVE_BACKUP_RESIDUAL_MAX,
-    fsolve_backup_step,
+    LM_BACKUP_RESIDUAL_MAX,
+    lm_backup_step,
 )
 
 # One entry per network species, in network order:
@@ -120,7 +122,7 @@ def forcing_fluxes(
 
 def fake_optimization_error(best_x: list[float]) -> OptimizationError:
     """A synthetic, fully-populated ``OptimizationError`` standing in for a
-    failed Newton / LM solve.
+    failed Newton solve.
 
     Constructed with positional arguments only: CPython never forwards
     keyword arguments to the ``__new__`` of an exception class, so the
@@ -162,15 +164,15 @@ def zone() -> RtZone:
 
 # ===================== Typed OptimizationError ===================== #
 def test_nan_state_raises_typed_optimization_error(zone: RtZone) -> None:
-    """A NaN state makes the Newton / LM chain fail with a *typed*
+    """A NaN state makes the Newton solve fail with a *typed*
     ``OptimizationError`` (the historical bug was a bare ``Exception``),
     with the best-iterate diagnostics populated for the Python driver.
 
     Two trigger classes: a NaN inside the aqueous block (the warm start
     itself is non-finite, so the recorded best iterate is non-finite too)
     and a NaN in the frozen mineral / exchange tail (the warm start stays
-    finite and can seed the fsolve backup, but the residual evaluation is
-    non-finite, so the solve still fails).
+    finite and can seed the scipy-LM backup, but the residual evaluation
+    is non-finite, so the solve still fails).
     """
     n_aq: int = zone.network.num_aqueous_species
 
@@ -306,10 +308,10 @@ def test_outgoing_mass_formula(zone: RtZone) -> None:
     assert np.all(np.asarray(vert) == 1e-20)
 
 
-# ===================== fsolve_backup_step ===================== #
-def test_fsolve_backup_rescues_converging_zone(zone: RtZone) -> None:
+# ===================== lm_backup_step ===================== #
+def test_lm_backup_rescues_converging_zone(zone: RtZone) -> None:
     """With a synthetic failed-solve error whose best iterate is a residual
-    root (a stall short of convergence), the fsolve backup re-solves the
+    root (a stall short of convergence), the scipy-LM backup re-solves the
     aqueous block, passes its acceptance checks, and the finalized step
     matches the internal solver's to solver tolerance."""
     n_aq: int = zone.network.num_aqueous_species
@@ -318,15 +320,16 @@ def test_fsolve_backup_rescues_converging_zone(zone: RtZone) -> None:
     reference = zone.step(C0, d, DT_DAYS)
     # The kinetic-solve solution stands in for Newton's best iterate: a
     # finite aqueous block at (near) a residual root, which is what the
-    # driver hands to fsolve in a rescuable failure.
+    # driver hands to the scipy-LM backup in a rescuable failure.
     sol_aq: NDArray[np.float64] = np.asarray(zone.solve_rt_step(C0, d, DT_DAYS))[:n_aq]
     err = fake_optimization_error(best_x=list(sol_aq))
 
-    rescued = fsolve_backup_step(zone, C0, d, DT_DAYS, err, 0, verbose=False)
+    rescued = lm_backup_step(zone, C0, d, DT_DAYS, err, 0, verbose=False)
 
     assert rescued is not None
-    # fsolve started at a residual root, so it stays there: the finalized
-    # step matches the internal solver's bookkeeping to solver tolerance.
+    # The backup started at a residual root, so it stays there: the
+    # finalized step matches the internal solver's bookkeeping to solver
+    # tolerance.
     np.testing.assert_allclose(
         np.asarray(rescued.state),
         np.asarray(reference.state),
@@ -354,8 +357,8 @@ def test_fsolve_backup_rescues_converging_zone(zone: RtZone) -> None:
         atol=0.0,
     )
     # The acceptance bound is evaluated at the kinetic (pre-finalization)
-    # solution: fsolve was warm-started at ``sol_aq``, a residual root, and
-    # accepted there. The post-solve speciation re-equilibration then
+    # solution: the backup was warm-started at ``sol_aq``, a residual root,
+    # and accepted there. The post-solve speciation re-equilibration then
     # redistributes the secondary aqueous species, so the *final* state is
     # not expected to satisfy the kinetic residual bound (a normal
     # ``zone.step`` final state has the same residual for this network).
@@ -365,10 +368,10 @@ def test_fsolve_backup_rescues_converging_zone(zone: RtZone) -> None:
     f_max: float = float(
         np.max(np.abs(zone.residual_function(C0, x_full, d, DT_DAYS)[:n_aq]))
     )
-    assert f_max <= FSOLVE_BACKUP_RESIDUAL_MAX
+    assert f_max <= LM_BACKUP_RESIDUAL_MAX
 
 
-def test_fsolve_backup_refuses_dimension_mismatch(zone: RtZone) -> None:
+def test_lm_backup_refuses_dimension_mismatch(zone: RtZone) -> None:
     """The backup only re-solves failures of the aqueous kinetic block:
     a mismatched ``last_x`` size (e.g. a speciation solve) or a state that
     does not match the network both return ``None``."""
@@ -377,55 +380,52 @@ def test_fsolve_backup_refuses_dimension_mismatch(zone: RtZone) -> None:
 
     # ``last_x`` the wrong size: not an aqueous kinetic failure.
     wrong_dim_err = fake_optimization_error(best_x=[0.0] * (n_aq + 3))
-    assert fsolve_backup_step(zone, C0, d, DT_DAYS, wrong_dim_err, 0, False) is None
+    assert lm_backup_step(zone, C0, d, DT_DAYS, wrong_dim_err, 0, False) is None
 
     # A state that does not match the network size.
     short_state: NDArray[np.float64] = np.zeros(len(C0) - 1)
     good_err = fake_optimization_error(best_x=list(C0[:n_aq]))
-    assert (
-        fsolve_backup_step(zone, short_state, d, DT_DAYS, good_err, 0, False)
-        is None
-    )
+    assert lm_backup_step(zone, short_state, d, DT_DAYS, good_err, 0, False) is None
 
 
-def test_fsolve_backup_rejects_failed_fsolve(
+def test_lm_backup_rejects_failed_backup(
     zone: RtZone, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A fsolve result that is non-finite, or that stalls above the
+    """A scipy-LM result that is non-finite, or that stalls above the
     residual bar, is not used as a step result: the backup returns
     ``None`` so the driver can stop the run with the original failure.
     The first stub below is rejected because its residual (1.0) sits
-    far above the bar, whatever its ``ier``; the second because its
-    vector is non-finite."""
+    far above the bar, whatever its ``success`` flag; the second because
+    its vector is non-finite."""
     n_aq: int = zone.network.num_aqueous_species
     d = forcing(np.zeros(len(C0)))
     err = fake_optimization_error(best_x=list(C0[:n_aq]))
 
-    def not_converged(
-        _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        return np.full(n_aq, 1.0), {"fvec": np.ones(n_aq)}, 0, "no convergence"
+    def not_converged(_func: object, _x0: NDArray[np.float64], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            x=np.full(n_aq, 1.0), success=False, message="no convergence"
+        )
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", not_converged)
-    assert fsolve_backup_step(zone, C0, d, DT_DAYS, err, 0, False) is None
+    monkeypatch.setattr(reactive_transport_model, "root", not_converged)
+    assert lm_backup_step(zone, C0, d, DT_DAYS, err, 0, False) is None
 
-    def nan_solution(
-        _func: object, x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        return np.full(n_aq, np.nan), {"fvec": np.zeros(n_aq)}, 1, "converged"
+    def nan_solution(_func: object, _x0: NDArray[np.float64], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            x=np.full(n_aq, np.nan), success=True, message="converged"
+        )
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", nan_solution)
-    assert fsolve_backup_step(zone, C0, d, DT_DAYS, err, 0, False) is None
+    monkeypatch.setattr(reactive_transport_model, "root", nan_solution)
+    assert lm_backup_step(zone, C0, d, DT_DAYS, err, 0, False) is None
 
 
-def test_fsolve_backup_accepts_under_bar_result_regardless_of_ier(
+def test_lm_backup_accepts_under_bar_result_regardless_of_success(
     zone: RtZone, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An fsolve result that is finite and at or under the residual bar is
-    accepted whatever ``ier`` fsolve reported (hybrd flags a stationary
-    point "xtol too small" even at or under the bar), mirroring the
-    speciation backup's acceptance criterion: the flag is diagnostic-only
-    and the residual norm is the arbiter."""
+    """A scipy-LM result that is finite and at or under the residual bar is
+    accepted whatever ``success`` flag it reported (MINPACK lmdif can flag
+    a stationary point as not converged even at or under the bar),
+    mirroring the speciation backup's acceptance criterion: the flag is
+    diagnostic-only and the residual norm is the arbiter."""
     n_aq: int = zone.network.num_aqueous_species
     d = forcing(np.zeros(len(C0)))
     sol_aq: NDArray[np.float64] = np.asarray(zone.solve_rt_step(C0, d, DT_DAYS))[:n_aq]
@@ -433,12 +433,12 @@ def test_fsolve_backup_accepts_under_bar_result_regardless_of_ier(
 
     def stalled_at_bar(
         _func: object, _x0: NDArray[np.float64], **_kwargs: object
-    ) -> tuple[NDArray[np.float64], dict[str, object], int, str]:
-        return sol_aq.copy(), {"fvec": np.zeros(n_aq)}, 5, "xtol too small"
+    ) -> SimpleNamespace:
+        return SimpleNamespace(x=sol_aq.copy(), success=False, message="xtol too small")
 
-    monkeypatch.setattr(reactive_transport_model, "fsolve", stalled_at_bar)
+    monkeypatch.setattr(reactive_transport_model, "root", stalled_at_bar)
 
-    rescued = fsolve_backup_step(zone, C0, d, DT_DAYS, err, 0, False)
+    rescued = lm_backup_step(zone, C0, d, DT_DAYS, err, 0, False)
 
     assert rescued is not None
     reference = zone.step(C0, d, DT_DAYS)

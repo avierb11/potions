@@ -34,6 +34,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import base64
 import dataclasses
 import json
+import pickle
 import re
 import threading
 import time
@@ -91,6 +92,7 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QTabBar,
     QTableView,
+    QTabWidget,
     QToolBar,
     QToolButton,
     QStyleOptionViewItem,
@@ -158,6 +160,13 @@ from .test_gui import (
     write_saved_run,
     input_data,
     model_inputs,
+)
+from .test_rt_failure import (
+    N_SPECIES,
+    make_forcing,
+    make_model,
+    make_optimization_error,
+    make_zone,
 )
 
 
@@ -572,10 +581,15 @@ class FakeMessageBox:
     class StandardButton:
         No: int = 0
         Yes: int = 1
+        # The real Qt values (0x800 / 0x200000), so a Save/Close
+        # idiom is exercised exactly as in production.
+        Save: int = 2048
+        Close: int = 2097152
 
     answer: int = StandardButton.No
     critical_calls: list[tuple[str, str]] = []
     information_calls: list[tuple[str, str]] = []
+    question_calls: list[tuple[str, str, int, int]] = []
 
     @staticmethod
     def question(
@@ -583,7 +597,9 @@ class FakeMessageBox:
         title: str,
         text: str,
         buttons: int = 0,
+        default_button: int = 0,
     ) -> int:
+        FakeMessageBox.question_calls.append((title, text, buttons, default_button))
         return FakeMessageBox.answer
 
     @staticmethod
@@ -603,6 +619,46 @@ class FakeMessageBox:
         *buttons: object,
     ) -> None:
         FakeMessageBox.information_calls.append((title, text))
+
+
+def rt_numerical_error(attach_repro: bool = True) -> pt.RtNumericalError:
+    """
+    A minimal ``RtNumericalError`` carrying a small repro context.
+
+    The zone, forcing, and solver math info come from the shared
+    ``test_rt_failure`` helpers; the repro dict carries the three fields
+    the GUI failure dialog reads (``summary``, ``zone_name``,
+    ``step_index``).  When `attach_repro` is False the exception has no
+    ``__rt_repro__`` attribute at all.
+
+    Args:
+        attach_repro: Whether to attach the repro-context dict to the
+            exception.
+
+    Returns:
+        The constructed exception (its ``str`` is a fixed test message).
+    """
+    message: str = "synthetic kinetic failure (test)"
+    err = pt.RtNumericalError(
+        "other",
+        type(make_model()),
+        make_zone("failure_zone"),
+        np.zeros(N_SPECIES),
+        np.zeros(N_SPECIES),
+        make_forcing(),
+        make_optimization_error("kinetic"),
+        message,
+    )
+    if attach_repro:
+        err.__rt_repro__ = {  # type: ignore[attr-defined]
+            "zone_name": "failure_zone",
+            "step_index": 3,
+            "summary": (
+                "reactive-transport step failure: zone 'failure_zone' "
+                f"(index 0) at step 3 (dt=0.03d) | OptimizationError: {message}"
+            ),
+        }
+    return err
 
 
 # ------------------------------------------------------------------ #
@@ -748,15 +804,11 @@ class TestMainWindowStartup:
             ]
             docks: list[gui_figure_panel.FigureDock] = panel.docks()
             assert [dock.windowTitle() for dock in docks] == titles
-            # The docks share a single tab bar, tabified in page order.
-            tab_bars: list[QTabBar] = [
-                bar for bar in win.findChildren(QTabBar) if bar.isVisible()
-            ]
-            assert len(tab_bars) == 1
-            assert [
-                tab_bars[0].tabText(index)
-                for index in range(tab_bars[0].count())
-            ] == titles
+            # The docks share a single tab bar, tabified in page
+            # order; the helper picks it out from the objective
+            # sections' own tab bars.
+            bar: QTabBar = figure_tab_bar(win)
+            assert [bar.tabText(index) for index in range(bar.count())] == titles
         finally:
             close_window(win)
 
@@ -810,18 +862,16 @@ class TestMainWindowStartup:
             table.horizontalHeader().resizeSections()
             table.verticalHeader().resizeSections()
             # The expected blocks mirror the panel's visible blocks:
-            # the heading and the objective section (the table with
-            # its weights grid beside it); the fake run's objectives
-            # carry no load rows, so the load section stays hidden.
+            # the heading and the objective section (its tab widget
+            # holding the table and the weights grid); the fake run's
+            # objectives carry no load rows, so the load section stays
+            # hidden.
             blocks: list[tuple[int, int]] = [
                 (
                     win._objective_heading.sizeHint().width(),
                     win._objective_heading.sizeHint().height(),
                 ),
-                win._objective_section_block(
-                    table,
-                    win._objective_weights_panel,
-                ),
+                win._objective_section_block(win._objective_tabs),
             ]
             width, height = gui_window.objective_panel_size(
                 blocks,
@@ -904,10 +954,7 @@ class TestMainWindowStartup:
                     win._objective_heading.sizeHint().width(),
                     win._objective_heading.sizeHint().height(),
                 ),
-                win._objective_section_block(
-                    table,
-                    win._objective_weights_panel,
-                ),
+                win._objective_section_block(win._objective_tabs),
             ]
             width, height = gui_window.objective_panel_size(
                 blocks,
@@ -918,8 +965,10 @@ class TestMainWindowStartup:
                 win._objective_panel.width(),
                 win._objective_panel.height(),
             ) == (width, height)
-            # The weights grid is beside its table, so it adds to the
-            # panel's width, never to its height.
+            # The weights grid shares its section's tab widget with
+            # the table rather than sitting beside it, so it can only
+            # widen or heighten the section's block, never add a
+            # column of its own next to the table.
             assert win._objective_weights_panel.sizeHint().width() > 0
             assert (
                 win._objective_weights_panel.sizeHint().height()
@@ -936,16 +985,16 @@ class TestMainWindowStartup:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """
-        A run with mass-flux objectives keeps both tables and both
-        weights grids fully readable at once.
+        A run with mass-flux objectives keeps both sections' weights
+        one tab away from their tables.
 
         The reactive transport case is the fullest the panel ever
         gets: two tables, each with a weight spin box in every
-        searchable cell.  Stacking those weights under the tables made
-        a panel taller than a screen, whose bottom rows the user could
-        only reach by scrolling.  Each grid beside its own table keeps
-        the panel at the height of its two tables, so every cell and
-        every spin box is inside it.
+        searchable cell.  Laying the grids beside the tables made the
+        panel wider than the window in that mode; tabbing each grid
+        behind its own table holds the panel to the width of its
+        wider page, and every spin box sits inside the panel whenever
+        its section shows the Weights tab.
         """
         calls: list[np.ndarray] = []
         win = make_window(
@@ -959,29 +1008,35 @@ class TestMainWindowStartup:
                 lambda: win._worker is None and win._results is not None
             )
             pump(50)
-            sections: list[tuple[QTableView, QWidget]] = [
-                (win._objective_table, win._objective_weights_panel),
-                (win._load_objective_table, win._load_objective_weights_panel),
+            sections: list[tuple[QTableView, QTabWidget, QGridLayout]] = [
+                (
+                    win._objective_table,
+                    win._objective_tabs,
+                    win._objective_weights_grid,
+                ),
+                (
+                    win._load_objective_table,
+                    win._load_objective_tabs,
+                    win._load_objective_weights_grid,
+                ),
             ]
-            for table, weights_panel in sections:
-                # A grid beside its table adds width to the section,
-                # never height: the section is its table's own size.
-                assert not weights_panel.isHidden()
-                assert weights_panel.sizeHint().width() > 0
-                assert win._objective_section_block(table, weights_panel)[1] == (
-                    win._objective_table_block(table)[1]
-                )
+            for table, tabs, grid in sections:
+                # A run with load rows leaves every section's Weights
+                # tab available, and its grid holds spin boxes.
+                assert not table.isHidden()
+                assert tabs.isTabVisible(gui_window.OBJECTIVE_WEIGHTS_TAB)
+                assert weights_pairs(grid)
             blocks: list[tuple[int, int]] = [
                 (
                     win._objective_heading.sizeHint().width(),
                     win._objective_heading.sizeHint().height(),
                 ),
-                win._objective_section_block(*sections[0]),
+                win._objective_section_block(win._objective_tabs),
                 (
                     win._load_objective_heading.sizeHint().width(),
                     win._load_objective_heading.sizeHint().height(),
                 ),
-                win._objective_section_block(*sections[1]),
+                win._objective_section_block(win._load_objective_tabs),
             ]
             width, height = gui_window.objective_panel_size(
                 blocks,
@@ -992,33 +1047,31 @@ class TestMainWindowStartup:
             assert (panel.width(), panel.height()) == (width, height)
             # Lay the window out for real (the offscreen window has no
             # geometry until it is shown) and check the placed widgets:
-            # each section's table and its grid, and every spin box,
-            # sits inside the panel.  Nothing is left below it, where
-            # only scrolling would reach it.
+            # each section's table sits inside the panel on the Values
+            # tab, and every spin box inside it on the Weights tab.
+            # Nothing is left below it, where only scrolling would
+            # reach it.
             win.show()
             pump(50)
             panel_rect: QRect = QRect(0, 0, panel.width(), panel.height())
-            widgets: list[QWidget] = [
-                widget
-                for table, weights_panel in sections
-                for widget in (table, weights_panel)
-            ]
-            spins: list[QDoubleSpinBox] = [
-                spin
-                for grid in (
-                    win._objective_weights_grid,
-                    win._load_objective_weights_grid,
+            for table, tabs, grid in sections:
+                tabs.setCurrentIndex(gui_window.OBJECTIVE_VALUES_TAB)
+                pump(10)
+                placed: QRect = QRect(
+                    table.mapTo(panel, QPoint(0, 0)), table.size()
                 )
-                for _, spin in weights_pairs(grid)
-            ]
-            assert spins
-            widgets += spins
-            for widget in widgets:
-                placed: QRect = QRect(widget.mapTo(panel, QPoint(0, 0)), widget.size())
                 assert placed.width() > 0 and placed.height() > 0
                 assert panel_rect.contains(placed), (
-                    f"{type(widget).__name__} falls outside the objective panel"
+                    "the objective table falls outside the objective panel"
                 )
+                tabs.setCurrentIndex(gui_window.OBJECTIVE_WEIGHTS_TAB)
+                pump(10)
+                for _, spin in weights_pairs(grid):
+                    placed = QRect(spin.mapTo(panel, QPoint(0, 0)), spin.size())
+                    assert placed.width() > 0 and placed.height() > 0
+                    assert panel_rect.contains(placed), (
+                        "a weight spin box falls outside the objective panel"
+                    )
         finally:
             close_window(win)
 
@@ -1740,7 +1793,10 @@ def figure_tab_bar(win: gui_window.MainWindow) -> QTabBar:
     """
     The laid-out tab bar the figure docks share.
 
-    Exactly one visible bar sits inside the window's own rect.  A
+    Exactly one visible bar sits inside the window's own rect outside
+    the objective panel: each objective section is a tab widget with
+    a bar of its own (its Values and Weights tabs), and those bars are
+    not the figure strip's, so they are filtered out here.  A
     teardown rebuild deletes the replaced docks with
     `deleteLater`, and Qt delivers those deferred deletions only
     when control returns to the event loop's main iteration — the
@@ -1773,10 +1829,13 @@ def figure_tab_bar(win: gui_window.MainWindow) -> QTabBar:
                 # nothing left to flush for it.
                 continue
     window_rect: QRect = QRect(0, 0, win.width(), win.height())
+    objective_panel: QWidget = win._objective_panel
     tab_bars: list[QTabBar] = [
         bar
         for bar in win.findChildren(QTabBar)
-        if bar.isVisible() and bar.geometry().intersects(window_rect)
+        if bar.isVisible()
+        and bar.geometry().intersects(window_rect)
+        and not objective_panel.isAncestorOf(bar)
     ]
     assert len(tab_bars) == 1, "Expected exactly one visible tab bar."
     return tab_bars[0]
@@ -2268,6 +2327,153 @@ class TestMainWindowRuns:
         finally:
             close_window(win)
 
+    def test_rt_failure_offer_saves_repro_pickle(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An RT numerical failure offers to save its repro context."""
+        err = rt_numerical_error()
+        saved: Path = tmp_path / "failure.pkl"
+        save_calls: list[tuple[object, ...]] = []
+
+        def fake(
+            x: np.ndarray, _input_data: gui_data.GuiInputData
+        ) -> gui_data.GuiRunResults:
+            raise err
+
+        def fake_get_save_file_name(*args: object) -> tuple[str, str]:
+            save_calls.append(args)
+            return (str(saved), "")
+
+        monkeypatch.setattr(gui_window, "QMessageBox", FakeMessageBox)
+        monkeypatch.setattr(
+            gui_window,
+            "QFileDialog",
+            SimpleNamespace(getSaveFileName=fake_get_save_file_name),
+        )
+        monkeypatch.setattr(
+            FakeMessageBox, "answer", FakeMessageBox.StandardButton.Save
+        )
+        FakeMessageBox.question_calls.clear()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(gui_window, "arr_to_results", fake)
+        win = gui_window.MainWindow(input_data)
+        try:
+            wait_until(lambda: win._worker is None and saved.exists())
+            pump()
+            assert len(FakeMessageBox.question_calls) == 1
+            title, text, _buttons, _default = FakeMessageBox.question_calls[0]
+            assert title == "Reactive transport failure"
+            assert "failure_zone" in text
+            assert "load_rt_failure" in text
+            # The save dialog defaults to a name derived from the failure.
+            assert save_calls
+            assert "rt_failure_failure_zone_step_3.pkl" in save_calls[0]
+            with open(saved, "rb") as fh:
+                loaded_repro = pickle.load(fh)
+            assert loaded_repro["zone_name"] == "failure_zone"
+            assert loaded_repro["step_index"] == 3
+            assert str(saved) in win._status_label.text()
+            assert win._results is None
+        finally:
+            close_window(win)
+
+    def test_rt_failure_close_writes_nothing(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Declining the offer writes no file and leaves the status standing."""
+        err = rt_numerical_error()
+        saved: Path = tmp_path / "failure.pkl"
+        save_calls: list[tuple[object, ...]] = []
+
+        def fake(
+            x: np.ndarray, _input_data: gui_data.GuiInputData
+        ) -> gui_data.GuiRunResults:
+            raise err
+
+        def fake_get_save_file_name(*args: object) -> tuple[str, str]:
+            save_calls.append(args)
+            return ("", "")
+
+        monkeypatch.setattr(gui_window, "QMessageBox", FakeMessageBox)
+        monkeypatch.setattr(
+            gui_window,
+            "QFileDialog",
+            SimpleNamespace(getSaveFileName=fake_get_save_file_name),
+        )
+        monkeypatch.setattr(
+            FakeMessageBox, "answer", FakeMessageBox.StandardButton.Close
+        )
+        FakeMessageBox.question_calls.clear()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(gui_window, "arr_to_results", fake)
+        win = gui_window.MainWindow(input_data)
+        try:
+            wait_until(
+                lambda: win._worker is None
+                and len(FakeMessageBox.question_calls) == 1
+            )
+            pump()
+            assert not saved.exists()
+            assert save_calls == []
+            assert win._status_label.text() == (
+                f"Run failed: RtNumericalError: {err}"
+            )
+            assert win._results is None
+        finally:
+            close_window(win)
+
+    def test_rt_failure_without_repro_offers_nothing(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An RT failure without a repro context gets no dialog at all."""
+        err = rt_numerical_error(attach_repro=False)
+        save_calls: list[tuple[object, ...]] = []
+
+        def fake(
+            x: np.ndarray, _input_data: gui_data.GuiInputData
+        ) -> gui_data.GuiRunResults:
+            raise err
+
+        def fake_get_save_file_name(*args: object) -> tuple[str, str]:
+            save_calls.append(args)
+            return ("", "")
+
+        monkeypatch.setattr(gui_window, "QMessageBox", FakeMessageBox)
+        monkeypatch.setattr(
+            gui_window,
+            "QFileDialog",
+            SimpleNamespace(getSaveFileName=fake_get_save_file_name),
+        )
+        FakeMessageBox.question_calls.clear()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(gui_window, "arr_to_results", fake)
+        win = gui_window.MainWindow(input_data)
+        try:
+            wait_until(
+                lambda: win._worker is None
+                and win._status_label.text() == (
+                    f"Run failed: RtNumericalError: {err}"
+                )
+            )
+            pump()
+            assert FakeMessageBox.question_calls == []
+            assert save_calls == []
+            assert win._results is None
+        finally:
+            close_window(win)
+
     def test_save_run(
         self,
         qapp: QApplication,
@@ -2713,6 +2919,95 @@ class TestMainWindowRuns:
             assert win._objective_model.columnCount() == 4
             assert win._save_action.isEnabled()
             assert not win._run_action.isEnabled()
+        finally:
+            close_window(win)
+
+    def test_mode_switch_failure_clears_stale_results(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """
+        A run that fails while the results on screen are from the
+        other run mode resets the objective tables, weights, and
+        figures instead of leaving the previous mode's views behind.
+        """
+        message: str = "the zone volume exceeds its maximum"
+        full_calls: list[np.ndarray] = []
+        hydro_calls: list[np.ndarray] = []
+        full_fails: list[bool] = [False]
+
+        def full_fake(
+            x: np.ndarray, input_data: gui_data.GuiInputData
+        ) -> gui_data.GuiRunResults:
+            if full_fails[0]:
+                raise WaterVolumeError(message)
+            full_calls.append(np.array(x))
+            hydro, rt = synthetic_results(input_data)
+            return gui_data.GuiRunResults(hydro, rt)
+
+        monkeypatch.setattr(gui_window, "QMessageBox", FakeMessageBox)
+        FakeMessageBox.critical_calls.clear()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(gui_window, "arr_to_results", full_fake)
+        monkeypatch.setattr(
+            gui_window,
+            "arr_to_hydro_results",
+            fake_results_factory(hydro_calls, input_data, hydro_only=True),
+        )
+        win = gui_window.MainWindow(input_data)
+        try:
+            # The startup run is in full mode; its results fill the
+            # objective table and the figures.
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            pump()
+            assert table_headers(win._objective_model) == [
+                "Streamflow",
+                "DOC",
+                "DIC",
+                "Ca++",
+            ]
+            assert win._figure_panel.page_count() == 9
+
+            # Switching to hydrology re-runs in that mode and narrows
+            # the objective table to the streamflow column.
+            win._mode_action.setChecked(True)
+            wait_until(
+                lambda: win._run_generation == 2
+                and win._worker is None
+                and win._last_run_mode == MODE_HYDRO
+            )
+            pump(50)
+            assert len(hydro_calls) == 1
+            assert table_headers(win._objective_model) == ["Streamflow"]
+            assert win._figure_panel.page_count() == 3
+
+            # The next full-mode run fails; the hydrology views must
+            # not survive it, since they describe the wrong model.
+            full_fails[0] = True
+            win._mode_action.setChecked(False)
+            wait_until(
+                lambda: win._worker is None
+                and win._status_label.text()
+                == f"Run failed: WaterVolumeError: {message}"
+            )
+            pump()
+            assert FakeMessageBox.critical_calls == [
+                ("Water volume error", message)
+            ]
+            assert win._results is None
+            assert win._last_run_x is None
+            assert win._last_run_mode is None
+            assert table_headers(win._objective_model) == []
+            assert table_headers(win._load_objective_model) == []
+            assert weights_pairs(win._objective_weights_grid) == []
+            assert win._figure_panel.page_count() == 0
+            assert not win._save_action.isEnabled()
+            assert win._run_action.isEnabled()
         finally:
             close_window(win)
 
@@ -3521,6 +3816,49 @@ class TestFigureDocks:
                 panel._canvases, new_figures, strict=True
             ):
                 assert canvas.figure is fig
+        finally:
+            window.close()
+            pump()
+
+    def test_in_place_update_restates_the_figure_at_the_canvas_size(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        An in-place swap restates the incoming figure at the
+        canvas's current pixel size, not at the builder's figsize.
+
+        The canvas's resize handling is the only code that syncs a
+        figure's size to the widget's pixel size, and it does not
+        run for an in-place update because the widget did not
+        resize.  Without the restatement the swapped-in figure
+        keeps the builder's figsize, so the Agg render buffer no
+        longer matches the widget and the refresh paints the new
+        figure cropped or misaligned until the next resize (a
+        divider drag).
+        """
+        window, view_menu = docks_window()
+        try:
+            panel = gui_figure_panel.FigurePanel(window, view_menu)
+            panel.set_figures([figure("A"), figure("B")])
+            pump()
+            canvas = panel._canvases[0]
+            # Give the canvas a size the builders' figures do not
+            # carry, so a missing restatement is unambiguous.
+            canvas.resize(900, 300)
+            pump()
+            panel.set_figures([figure("A"), figure("B")])
+            pump()
+            expected: tuple[float, float] = (
+                canvas.width() * canvas.device_pixel_ratio,
+                canvas.height() * canvas.device_pixel_ratio,
+            )
+            fig_px = canvas.figure.get_size_inches() * canvas.figure.dpi
+            assert fig_px[0] == pytest.approx(expected[0], rel=1e-6)
+            assert fig_px[1] == pytest.approx(expected[1], rel=1e-6)
+            # The render buffer the paint path blits matches too.
+            renderer = canvas.get_renderer()  # type: ignore[no-untyped-call]
+            assert renderer.width == pytest.approx(expected[0], rel=1e-6)
+            assert renderer.height == pytest.approx(expected[1], rel=1e-6)
         finally:
             window.close()
             pump()
@@ -5894,8 +6232,10 @@ class TestObjectiveSelection:
                 "Ca++ load",
             ]
             assert not win._load_objective_heading.isHidden()
-            assert not win._load_objective_row.isHidden()
-            assert not win._load_objective_weights_panel.isHidden()
+            assert not win._load_objective_tabs.isHidden()
+            assert win._load_objective_tabs.isTabVisible(
+                gui_window.OBJECTIVE_WEIGHTS_TAB
+            )
         finally:
             close_window(win)
 
@@ -5926,8 +6266,7 @@ class TestObjectiveSelection:
             pump(50)
             assert win._load_objective_model.columnCount() == 0
             assert win._load_objective_heading.isHidden()
-            assert win._load_objective_row.isHidden()
-            assert win._load_objective_weights_panel.isHidden()
+            assert win._load_objective_tabs.isHidden()
             assert table_headers(win._objective_model) == [
                 "Streamflow",
                 "DOC",
@@ -6068,24 +6407,21 @@ class TestObjectiveWeights:
                 win._objective_weight(term) == pytest.approx(1.0)
                 for term in terms
             )
-            for table, model, grid, panel, heading in (
+            for table, model, tabs, grid in (
                 (
                     win._objective_table,
                     win._objective_model,
+                    win._objective_tabs,
                     win._objective_weights_grid,
-                    win._objective_weights_panel,
-                    win._objective_weights_heading,
                 ),
                 (
                     win._load_objective_table,
                     win._load_objective_model,
+                    win._load_objective_tabs,
                     win._load_objective_weights_grid,
-                    win._load_objective_weights_panel,
-                    win._load_objective_weights_heading,
                 ),
             ):
-                assert not panel.isHidden()
-                assert not heading.isHidden()
+                assert tabs.isTabVisible(gui_window.OBJECTIVE_WEIGHTS_TAB)
                 targets: list[str]
                 metrics: list[str]
                 targets, metrics = grid_headings(grid)
@@ -6094,10 +6430,16 @@ class TestObjectiveWeights:
                 # One spin box per crossing of the grid's own labels:
                 # the grid is the table's shape, with no empty cell.
                 assert len(weights_pairs(grid)) == len(targets) * len(metrics)
-                # The grid sits beside its table, so it is what holds
-                # the section to the table's height rather than adding
-                # a row per term.
-                assert panel.sizeHint().height() <= win._objective_table_block(table)[1]
+                # The grid shares its section's tab widget with the
+                # table rather than adding a row per term, so it stays
+                # within the table's own height.
+                weights_panel: QWidget = tabs.widget(
+                    gui_window.OBJECTIVE_WEIGHTS_TAB
+                )
+                assert (
+                    weights_panel.sizeHint().height()
+                    <= win._objective_table_block(table)[1]
+                )
         finally:
             close_window(win)
 
@@ -6156,8 +6498,8 @@ class TestObjectiveWeights:
     ) -> None:
         """
         With no selectable term the weights grid holds no items, its
-        whole section hides, and the panel refits without that block
-        or the load block.
+        section's Weights tab hides, and the panel refits without that
+        block or the load block.
         """
         calls: list[np.ndarray] = []
         win = make_window(
@@ -6181,33 +6523,23 @@ class TestObjectiveWeights:
             pump()
             # Qt never shrinks a `QGridLayout`'s row count, so the item
             # count is what says each grid emptied, and each section's
-            # own visibility is what the panel's fit mirrors.
-            for grid, panel, heading in (
-                (
-                    win._objective_weights_grid,
-                    win._objective_weights_panel,
-                    win._objective_weights_heading,
-                ),
-                (
-                    win._load_objective_weights_grid,
-                    win._load_objective_weights_panel,
-                    win._load_objective_weights_heading,
-                ),
+            # Weights tab visibility is what the panel's fit mirrors.
+            for grid, tabs in (
+                (win._objective_weights_grid, win._objective_tabs),
+                (win._load_objective_weights_grid, win._load_objective_tabs),
             ):
                 assert grid.count() == 0
-                assert panel.isHidden()
-                assert heading.isHidden()
-            assert win._load_objective_row.isHidden()
+                assert not tabs.isTabVisible(
+                    gui_window.OBJECTIVE_WEIGHTS_TAB
+                )
+            assert win._load_objective_tabs.isHidden()
             assert win._load_objective_heading.isHidden()
             blocks: list[tuple[int, int]] = [
                 (
                     win._objective_heading.sizeHint().width(),
                     win._objective_heading.sizeHint().height(),
                 ),
-                win._objective_section_block(
-                    win._objective_table,
-                    win._objective_weights_panel,
-                ),
+                win._objective_section_block(win._objective_tabs),
             ]
             width, height = gui_window.objective_panel_size(
                 blocks,
