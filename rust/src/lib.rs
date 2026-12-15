@@ -40,6 +40,7 @@ use crate::{
 };
 pub mod common_types;
 pub mod hydro;
+pub mod lm_solver;
 pub mod math;
 pub mod reactive_transport;
 pub mod units;
