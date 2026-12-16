@@ -31,8 +31,9 @@ hydrology-only run mode shows the first three):
 
 5. *River loads* — the time series of each selected river species'
    mass load through the river: the simulated concentration times
-   the river discharge, simulated values only (see the builder's
-   docstring for why there are no observed loads).
+   the river discharge, and — when the record carries them — the
+   measured load (measured discharge times measured concentration)
+   as scatter points on the days the record measures them.
 
 6. *Concentration vs. discharge* — the log-log scatter of
    concentration against discharge for every selected river species:
@@ -863,6 +864,8 @@ def make_river_loads_figure(
     hydro_sim: pd.DataFrame,
     species: list[str],
     window: tuple[pd.Timestamp, pd.Timestamp],
+    q_meas: pd.Series | None = None,
+    conc_df: pd.DataFrame | None = None,
     overlay_rt_sim: pd.DataFrame | None = None,
     overlay_hydro_sim: pd.DataFrame | None = None,
 ) -> Figure:
@@ -873,12 +876,17 @@ def make_river_loads_figure(
     simulated concentration (the ``{species}_riv`` column) times the
     simulated river discharge (``streamflow_sim``, the model's
     ``doc_load`` convention: load = concentration x discharge) — is
-    drawn as a line, in the species' color.
+    drawn as a line, in the species' lighter simulated shade.
 
-    The figure carries the simulated loads only: the river species
-    have no continuous observed concentration record at the site, so
-    an observed load would not be a measurement (an approved
-    deviation from the figure spec, which calls for both).
+    When the record's observed data are given, the measured load —
+    the measured discharge (`q_meas`) times the measured
+    concentration (the species' column of `conc_df`) — is drawn as
+    scatter points on the days the record has both, in the species'
+    darker measured shade, as all observations are.  A species the
+    record does not measure keeps its simulated line only, and a
+    record without measured streamflow or concentrations drops every
+    observed point and the measured legend row: the simulated lines
+    and their row stay.
 
     The record is clipped to the plotting `window`, so a range that
     ends after the record's last day (the partial 2025 water year)
@@ -887,11 +895,12 @@ def make_river_loads_figure(
     A previous run's results, when the overlay frames are given, are
     drawn first and faintly (half transparent, unlabeled) behind the
     current run's loads; a species the previous simulation does not
-    carry is skipped.
+    carry is skipped.  The observed loads carry no overlay: they do
+    not vary between runs.
 
-    The frameless species legend sits below the axes, inside the
-    figure, so it never overlaps the drawn series and stays in the
-    figure panel's page export.
+    The frameless simulated and measured legend rows sit below the
+    axes, inside the figure, so they never overlap the drawn series
+    and stay in the figure panel's page export.
 
     Args:
         rt_sim: The reactive-transport simulation DataFrame, for the
@@ -901,6 +910,12 @@ def make_river_loads_figure(
         species: The river species to plot.
         window: The plotting window, as
             `potions.gui.common.water_year_window` returns it.
+        q_meas: The measured river discharge over the full record, in
+            millimeters per day; None when the record carries no
+            streamflow column.
+        conc_df: The measured river concentrations over the full
+            record, one column per species; zero columns when the
+            record carries no concentrations.
         overlay_rt_sim: The previous run's reactive-transport
             simulation, for the faint loads overlay; None for no
             overlay.
@@ -912,6 +927,12 @@ def make_river_loads_figure(
     """
     rt_plot: pd.DataFrame = clip_frame(rt_sim, window)
     hydro_plot: pd.DataFrame = clip_frame(hydro_sim, window)
+    q_plot: pd.Series | None = (
+        clip_series(q_meas, window) if q_meas is not None else None
+    )
+    conc_plot: pd.DataFrame | None = (
+        clip_frame(conc_df, window) if conc_df is not None else None
+    )
     overlay_rt_plot: pd.DataFrame | None = (
         clip_frame(overlay_rt_sim, window)
         if overlay_rt_sim is not None
@@ -952,6 +973,20 @@ def make_river_loads_figure(
             color=RIVER_SPECIES_SIM_COLORS[species_name],
             linewidth=1,
         )
+        # The observed load: the measured discharge times the
+        # measured concentration, on the days the record has both.
+        # A species the record does not measure keeps its simulated
+        # line only.
+        if q_plot is not None and conc_plot is not None:
+            if species_name in conc_plot.columns:
+                load: pd.Series = q_plot * conc_plot[species_name]
+                sampled: pd.Series = load.dropna()
+                ax.scatter(
+                    sampled.index,
+                    sampled,
+                    s=5,
+                    color=RIVER_SPECIES_MEAS_COLORS[species_name],
+                )
 
     ax.set_title("River loads")
     ax.set_ylabel("Load (mm·mol/L/d)")
@@ -961,17 +996,47 @@ def make_river_loads_figure(
     )
     fig.subplots_adjust(left=0.07, right=0.96, top=0.88)
 
-    legend: Legend = attach_legend(
+    sim_row: Legend = attach_legend(
         fig,
         [
             Line2D([], [], color=RIVER_SPECIES_SIM_COLORS[name], linewidth=2)
             for name in species
         ],
         list(species),
-        title="Species",
+        title="Simulated",
         ncol=max(len(species), 1),
     )
-    fig.subplots_adjust(bottom=legend_top_edge(fig, legend) + axes_gap(fig))
+    # The measured row names the species the record actually
+    # measures — the observed points exist only for those — and is
+    # dropped entirely when the record measures none.
+    measured_names: list[str] = (
+        [name for name in species if name in conc_plot.columns]
+        if q_meas is not None and conc_plot is not None
+        else []
+    )
+    meas_row: Legend | None = None
+    if measured_names:
+        meas_row = attach_legend(
+            fig,
+            [
+                Line2D(
+                    [],
+                    [],
+                    marker="o",
+                    color=RIVER_SPECIES_MEAS_COLORS[name],
+                    linestyle="none",
+                    markersize=3,
+                )
+                for name in measured_names
+            ],
+            measured_names,
+            title="Measured",
+            above=sim_row,
+        )
+    bottom_row: Legend = meas_row if meas_row is not None else sim_row
+    fig.subplots_adjust(
+        bottom=legend_top_edge(fig, bottom_row) + axes_gap(fig)
+    )
 
     return fig
 

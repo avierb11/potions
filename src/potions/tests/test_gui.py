@@ -3045,7 +3045,9 @@ class TestPartitioningFigure:
 
 
 class TestRiverLoadsFigure:
-    """The river loads (simulated concentration x discharge) figure."""
+    """The river loads figure: simulated load lines, and the
+    observed loads (measured Q x measured concentrations) as scatter
+    points on the days the record measures them."""
 
     SPECIES: tuple[str, ...] = ("DOC", "DIC", "Ca++")
 
@@ -3141,7 +3143,7 @@ class TestRiverLoadsFigure:
         assert len(fig.legends) == 1
         legend = fig.legends[0]
         assert legend.get_frame().get_visible() is False
-        assert legend.get_title().get_text() == "Species"
+        assert legend.get_title().get_text() == "Simulated"
         assert [text.get_text() for text in legend.get_texts()] == list(
             self.SPECIES
         )
@@ -3221,6 +3223,162 @@ class TestRiverLoadsFigure:
         )
         # Two overlay lines (Ca++ missing), three current.
         assert len(line_artists(fig.axes[0])) == 5
+
+    def test_measured_loads_scatter_on_sample_days(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Observed loads are scatter points on the days the record
+        has both a measured Q and a measured concentration; days
+        without either contribute no point."""
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        q_plot: pd.Series = gui_plots.clip_series(input_data.q_meas, window)
+        conc_plot: pd.DataFrame = gui_plots.clip_frame(
+            input_data.conc_df, window
+        )
+        fig: Figure = gui_plots.make_river_loads_figure(
+            synthetic_rt_sim(index, list(input_data.network.mineral_names)),
+            synthetic_hydro_sim(index),
+            list(self.SPECIES),
+            window,
+            q_meas=input_data.q_meas,
+            conc_df=input_data.conc_df,
+        )
+        ax: Axes = fig.axes[0]
+        scatters: list[PathCollection] = scatter_artists(ax)
+        assert len(scatters) == 3
+        for species, scatter in zip(self.SPECIES, scatters):
+            # The observed load: measured Q times the measured
+            # concentration, on the days both exist.
+            load: pd.Series = q_plot * conc_plot[species]
+            sampled: pd.Series = load.dropna()
+            offsets: np.ndarray = scatter.get_offsets()
+            assert len(offsets) == len(sampled)
+            np.testing.assert_allclose(offsets[:, 1], sampled.to_numpy())
+
+    def test_measured_loads_use_measured_colors(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Observed loads draw in the darker measured shade."""
+        index: pd.Index = input_data.forc.precip.index
+        fig: Figure = gui_plots.make_river_loads_figure(
+            synthetic_rt_sim(index, list(input_data.network.mineral_names)),
+            synthetic_hydro_sim(index),
+            list(self.SPECIES),
+            water_year_window(WATER_YEARS[0], WATER_YEARS[-1]),
+            q_meas=input_data.q_meas,
+            conc_df=input_data.conc_df,
+        )
+        ax: Axes = fig.axes[0]
+        expected: tuple[tuple[float, ...], ...] = tuple(
+            mcolors.to_rgba(color)
+            for color in RIVER_SPECIES_MEAS_COLORS.values()
+        )
+        scatters: list[PathCollection] = scatter_artists(ax)
+        assert len(scatters) == 3
+        for scatter in scatters:
+            facecolor = scatter.get_facecolor()
+            assert mcolors.to_rgba(facecolor) in expected
+
+    def test_unmeasured_species_get_no_points(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A species the record does not measure keeps its simulated
+        line and contributes no scatter."""
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        # A record that does not measure DIC.
+        conc_df: pd.DataFrame = input_data.conc_df.drop(columns=["DIC"])
+        fig: Figure = gui_plots.make_river_loads_figure(
+            synthetic_rt_sim(index, list(input_data.network.mineral_names)),
+            synthetic_hydro_sim(index),
+            list(self.SPECIES),
+            window,
+            q_meas=input_data.q_meas,
+            conc_df=conc_df,
+        )
+        ax: Axes = fig.axes[0]
+        # Three simulated lines, but only the two measured species
+        # contribute points.
+        assert len(line_artists(ax)) == len(self.SPECIES)
+        assert len(scatter_artists(ax)) == 2
+        # The Measured legend row names only the measured species.
+        assert len(fig.legends) == 2
+        meas_legend: Legend = fig.legends[1]
+        assert [text.get_text() for text in meas_legend.get_texts()] == [
+            name for name in self.SPECIES if name != "DIC"
+        ]
+
+    def test_no_observed_loads_without_measured_data(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A missing `q_meas` or `conc_df` degrades to the simulated
+        loads only: no scatter, and no Measured legend row."""
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        rt_sim: pd.DataFrame = synthetic_rt_sim(
+            index, list(input_data.network.mineral_names)
+        )
+        hydro_sim: pd.DataFrame = synthetic_hydro_sim(index)
+        for q_meas, conc_df in (
+            (None, None),
+            (None, input_data.conc_df),
+            (input_data.q_meas, None),
+        ):
+            fig: Figure = gui_plots.make_river_loads_figure(
+                rt_sim,
+                hydro_sim,
+                list(self.SPECIES),
+                window,
+                q_meas=q_meas,
+                conc_df=conc_df,
+            )
+            ax: Axes = fig.axes[0]
+            assert len(line_artists(ax)) == len(self.SPECIES)
+            assert scatter_artists(ax) == []
+            assert len(fig.legends) == 1
+            legend: Legend = fig.legends[0]
+            assert legend.get_title().get_text() == "Simulated"
+            assert [text.get_text() for text in legend.get_texts()] == list(
+                self.SPECIES
+            )
+
+    def test_legend_pairs_simulated_and_measured_rows(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """With observed loads the figure carries both legend rows:
+        "Simulated" lines and "Measured" marker-only handles, bare
+        species names, in species order."""
+        index: pd.Index = input_data.forc.precip.index
+        fig: Figure = gui_plots.make_river_loads_figure(
+            synthetic_rt_sim(index, list(input_data.network.mineral_names)),
+            synthetic_hydro_sim(index),
+            list(self.SPECIES),
+            water_year_window(WATER_YEARS[0], WATER_YEARS[-1]),
+            q_meas=input_data.q_meas,
+            conc_df=input_data.conc_df,
+        )
+        assert len(fig.legends) == 2
+        sim_legend: Legend = fig.legends[0]
+        meas_legend: Legend = fig.legends[1]
+        assert sim_legend.get_title().get_text() == "Simulated"
+        assert [text.get_text() for text in sim_legend.get_texts()] == list(
+            self.SPECIES
+        )
+        assert meas_legend.get_title().get_text() == "Measured"
+        assert [text.get_text() for text in meas_legend.get_texts()] == list(
+            self.SPECIES
+        )
+        # The simulated rows are plain lines; the measured rows are
+        # marker-only handles, as in the concentrations figure.
+        for handle in sim_legend.legend_handles:
+            assert isinstance(handle, Line2D)
+            assert handle.get_linestyle() != "none"
+            assert handle.get_marker() == "None"
+        for handle in meas_legend.legend_handles:
+            assert isinstance(handle, Line2D)
+            assert handle.get_marker() == "o"
+            assert handle.get_linestyle() == "None"
 
 
 class TestConcDischargeFigure:
