@@ -6381,6 +6381,8 @@ class MainWindow(QMainWindow):
                 hydro_sim,
                 selection.species,
                 window,
+                q_meas=self._input_data.q_meas,
+                conc_df=self._input_data.conc_df,
                 overlay_rt_sim=overlay_rt,
                 overlay_hydro_sim=overlay_hydro,
             )
