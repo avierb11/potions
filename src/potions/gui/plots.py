@@ -1295,6 +1295,158 @@ def make_zone_concentrations_figure(
     return fig
 
 
+def make_total_aqueous_storage_figure(
+    rt_sim: pd.DataFrame,
+    hydro_sim: pd.DataFrame,
+    species: list[str],
+    zones: list[str],
+    window: tuple[pd.Timestamp, pd.Timestamp],
+    overlay_rt_sim: pd.DataFrame | None = None,
+    overlay_hydro_sim: pd.DataFrame | None = None,
+    zone_labels: dict[str, str] = ZONE_LABELS,
+    zone_colors: dict[str, str] = ZONE_COLORS,
+) -> Figure:
+    """
+    Build the per-zone total aqueous storage figure.
+
+    Every selected zone's total aqueous storage is drawn as a line on
+    a single shared axis: the color encodes the zone (the project's
+    lateral-model palette), and the record is clipped to the plotting
+    `window`, so a range that ends after the record's last day (the
+    partial 2025 water year) still plots only the days the record
+    carries.
+
+    A zone's total aqueous storage is the sum over `species` of the
+    species' concentration in the zone (``{species}_{zone}``, mol/L)
+    times the zone's water storage (``s_{zone}``, mm).  One millimeter
+    of water over one square meter is one liter, so the product is
+    moles per square meter — the same unit the reaction-rate figure
+    uses.  A species whose ``{species}_{zone}`` column the frames do
+    not carry (derived species such as DIC, minerals, the sorbed
+    phases) is skipped, as is a zone the frames do not carry at all.
+
+    A previous run's results, when both overlay frames are given, are
+    drawn first and faintly (half transparent, unlabeled), so the
+    current run's series stay on top; a zone either overlay frame does
+    not carry is skipped.
+
+    The frameless zone legend sits below the axes, inside the
+    figure, so it never overlaps the drawn series and stays in the
+    figure panel's page export.
+
+    Args:
+        rt_sim: The reactive-transport simulation DataFrame, for the
+            per-species zone concentration columns (``{species}_{zone}``,
+            mol/L).
+        hydro_sim: The hydrology simulation DataFrame, for the per-zone
+            storage columns (``s_{zone}``, mm).
+        species: The aqueous species to sum over (the network's
+            primary and secondary names).
+        zones: The zones to plot.
+        window: The plotting window, as
+            `potions.gui.common.water_year_window` returns it.
+        overlay_rt_sim: The previous run's reactive-transport
+            simulation, for the faint mass overlay; None for no
+            overlay.
+        overlay_hydro_sim: The previous run's hydrology simulation,
+            for the faint mass overlay; None for no overlay.
+        zone_labels: The display name of every zone; defaults to the
+            lateral model's labels.
+        zone_colors: The line color of every zone; defaults to the
+            lateral model's palette.
+
+    Returns:
+        The completed figure.
+    """
+    rt_plot: pd.DataFrame = clip_frame(rt_sim, window)
+    hydro_plot: pd.DataFrame = clip_frame(hydro_sim, window)
+    overlay_rt_plot: pd.DataFrame | None = (
+        clip_frame(overlay_rt_sim, window)
+        if overlay_rt_sim is not None
+        else None
+    )
+    overlay_hydro_plot: pd.DataFrame | None = (
+        clip_frame(overlay_hydro_sim, window)
+        if overlay_hydro_sim is not None
+        else None
+    )
+
+    def zone_storage(
+        frame_rt: pd.DataFrame, frame_hydro: pd.DataFrame, zone: str
+    ) -> pd.Series | None:
+        # The zone's total aqueous storage in mol/m²: the sum over the
+        # species the frame carries of the concentration (mol/L) times
+        # the zone's water storage (mm).  None when the frame carries
+        # no storage column or no species column for the zone.
+        storage: str = f"s_{zone}"
+        if storage not in frame_hydro.columns:
+            return None
+        mass: pd.Series | None = None
+        for name in species:
+            column: str = f"{name}_{zone}"
+            if column not in frame_rt.columns:
+                continue
+            contribution: pd.Series = frame_rt[column] * frame_hydro[storage]
+            mass = contribution if mass is None else mass + contribution
+        return mass
+
+    fig: Figure = Figure(figsize=(15, 5))
+    ax: Axes = fig.gca()
+
+    # The previous run's masses, drawn first (behind) and faintly,
+    # without labels (they stay out of the legend).  A zone either
+    # overlay frame does not carry is skipped.
+    if overlay_rt_plot is not None and overlay_hydro_plot is not None:
+        for zone in zones:
+            overlay_mass: pd.Series | None = zone_storage(
+                overlay_rt_plot, overlay_hydro_plot, zone
+            )
+            if overlay_mass is None:
+                continue
+            ax.plot(
+                overlay_mass.index,
+                overlay_mass,
+                color=zone_colors[zone],
+                alpha=OVERLAY_ALPHA,
+                linewidth=1,
+            )
+
+    plotted_zones: list[str] = []
+    for zone in zones:
+        mass: pd.Series | None = zone_storage(rt_plot, hydro_plot, zone)
+        if mass is None:
+            continue
+        plotted_zones.append(zone)
+        ax.plot(
+            mass.index,
+            mass,
+            color=zone_colors[zone],
+            linewidth=1,
+        )
+
+    ax.set_title("Total aqueous storage")
+    ax.set_ylabel("Total aqueous storage (mol/m²)")
+    ax.set_xlim(
+        day_number(window[0]),
+        day_number(rt_plot.index.max()),
+    )
+    fig.subplots_adjust(left=0.07, right=0.96, top=0.88)
+
+    legend: Legend = attach_legend(
+        fig,
+        [
+            Line2D([], [], color=zone_colors[zone], linewidth=2)
+            for zone in plotted_zones
+        ],
+        [zone_labels[zone] for zone in plotted_zones],
+        title="Zone",
+        ncol=max(len(plotted_zones), 1),
+    )
+    fig.subplots_adjust(bottom=legend_top_edge(fig, legend) + axes_gap(fig))
+
+    return fig
+
+
 def make_river_concentrations_figure(
     rt_sim: pd.DataFrame,
     hydro_sim: pd.DataFrame,

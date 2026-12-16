@@ -3641,6 +3641,204 @@ class TestZoneConcentrationsFigure:
         ]
 
 
+class TestTotalAqueousStorageFigure:
+    """The per-zone total aqueous storage figure on synthetic data."""
+
+    SPECIES: tuple[str, ...] = ("DOC", "Ca++")
+    ZONES: list[str] = ["surface_hs", "ground_rp"]
+
+    def test_axes_and_labels(self, input_data: gui_data.GuiInputData) -> None:
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        fig: Figure = gui_plots.make_total_aqueous_storage_figure(
+            synthetic_rt_sim(index, []),
+            synthetic_hydro_sim(index),
+            list(self.SPECIES),
+            self.ZONES,
+            window,
+        )
+        assert len(fig.axes) == 1
+        ax: Axes = fig.axes[0]
+        assert ax.get_title() == "Total aqueous storage"
+        assert ax.get_ylabel() == "Total aqueous storage (mol/m²)"
+
+    def test_one_line_per_zone_clipped_to_window(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        fig: Figure = gui_plots.make_total_aqueous_storage_figure(
+            synthetic_rt_sim(index, []),
+            synthetic_hydro_sim(index),
+            list(self.SPECIES),
+            self.ZONES,
+            window,
+        )
+        ax: Axes = fig.axes[0]
+        lines: list[Line2D] = line_artists(ax)
+        assert len(lines) == 2
+        for line, zone in zip(lines, self.ZONES):
+            assert mcolors.to_rgba(line.get_color()) == mcolors.to_rgba(
+                ZONE_COLORS[zone]
+            )
+            assert line.get_linewidth() == 1
+        # Clipped to the window: the full record minus the spin-up.
+        assert len(np.asarray(lines[0].get_ydata())) == 2557
+        # The record ends before the window's end (the partial 2025
+        # water year), so the right limit is the record's last day.
+        assert ax.get_xlim() == (
+            day_number(window[0]),
+            day_number(index[-1]),
+        )
+
+    def test_mass_sums_species_over_storage(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        rt_sim: pd.DataFrame = synthetic_rt_sim(index, [])
+        hydro_sim: pd.DataFrame = synthetic_hydro_sim(index)
+        fig: Figure = gui_plots.make_total_aqueous_storage_figure(
+            rt_sim, hydro_sim, list(self.SPECIES), self.ZONES, window
+        )
+        lines: list[Line2D] = line_artists(fig.axes[0])
+        assert len(lines) == 2
+        for line, zone in zip(lines, self.ZONES):
+            # mol/L × mm = mol/m² (1 mm over 1 m² is 1 L).
+            expected: pd.Series = rt_sim[f"DOC_{zone}"] * hydro_sim[
+                f"s_{zone}"
+            ]
+            expected = expected + rt_sim[f"Ca++_{zone}"] * hydro_sim[
+                f"s_{zone}"
+            ]
+            expected = expected.loc[
+                (expected.index >= window[0]) & (expected.index <= window[1])
+            ]
+            np.testing.assert_allclose(
+                np.asarray(line.get_ydata()), np.asarray(expected)
+            )
+
+    def test_legend_below_the_axes(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        fig: Figure = gui_plots.make_total_aqueous_storage_figure(
+            synthetic_rt_sim(index, []),
+            synthetic_hydro_sim(index),
+            list(self.SPECIES),
+            self.ZONES,
+            window,
+        )
+        assert len(fig.legends) == 1
+        legend: Legend = fig.legends[0]
+        assert legend.get_frame().get_visible() is False
+        assert legend.get_title().get_text() == "Zone"
+        assert [text.get_text() for text in legend.get_texts()] == [
+            "Surface (HS)",
+            "Ground (RP)",
+        ]
+        # The legend sits below the axes, with the axes' reserved
+        # bottom margin keeping the two apart.
+        top, bottom = legend_extent_fractions(fig, legend)
+        assert top <= fig.axes[0].get_position().y0
+        assert bottom >= 0.0
+        assert fig.subplotpars.bottom >= top
+
+    def test_overlay_previous_run(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """The previous run's masses draw behind, faintly, out of the legend."""
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        rt_sim: pd.DataFrame = synthetic_rt_sim(index, [])
+        hydro_sim: pd.DataFrame = synthetic_hydro_sim(index)
+        overlay_rt: pd.DataFrame = rt_sim + 1.0
+        overlay_hydro: pd.DataFrame = hydro_sim + 10.0
+        fig: Figure = gui_plots.make_total_aqueous_storage_figure(
+            rt_sim,
+            hydro_sim,
+            list(self.SPECIES),
+            self.ZONES,
+            window,
+            overlay_rt_sim=overlay_rt,
+            overlay_hydro_sim=overlay_hydro,
+        )
+        lines: list[Line2D] = line_artists(fig.axes[0])
+        # The overlay lines are drawn first (behind) and half
+        # transparent; the current lines keep their full opacity.
+        assert len(lines) == 4
+        assert [line.get_alpha() for line in lines[:2]] == [0.5, 0.5]
+        assert [alpha(line) for line in lines[2:]] == [1.0, 1.0]
+        zone: str = self.ZONES[0]
+        expected: pd.Series = overlay_rt[f"DOC_{zone}"] * overlay_hydro[
+            f"s_{zone}"
+        ]
+        expected = expected + overlay_rt[f"Ca++_{zone}"] * overlay_hydro[
+            f"s_{zone}"
+        ]
+        expected = expected.loc[
+            (expected.index >= window[0]) & (expected.index <= window[1])
+        ]
+        np.testing.assert_allclose(
+            np.asarray(lines[0].get_ydata()), np.asarray(expected)
+        )
+
+    def test_skips_zones_and_species_without_columns(
+        self, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Absent species and zones contribute nothing; the rest still draw."""
+        index: pd.Index = input_data.forc.precip.index
+        window = water_year_window(WATER_YEARS[0], WATER_YEARS[-1])
+        rt_sim: pd.DataFrame = synthetic_rt_sim(index, []).drop(
+            columns=["Ca++_ground_rp"]
+        )
+        # A zone the rt frame carries no species columns for at all.
+        rt_sim = rt_sim.drop(
+            columns=[
+                name for name in rt_sim.columns if name.endswith("_snow_hs")
+            ]
+        )
+        hydro_sim: pd.DataFrame = synthetic_hydro_sim(index)
+        overlay_hydro: pd.DataFrame = synthetic_hydro_sim(index).drop(
+            columns=["s_ground_rp"]
+        )
+        fig: Figure = gui_plots.make_total_aqueous_storage_figure(
+            rt_sim,
+            hydro_sim,
+            # H+ is absent from the frame everywhere.
+            ["DOC", "Ca++", "H+"],
+            ["surface_hs", "ground_rp", "snow_hs"],
+            window,
+            overlay_rt_sim=synthetic_rt_sim(index, []),
+            overlay_hydro_sim=overlay_hydro,
+        )
+        lines: list[Line2D] = line_artists(fig.axes[0])
+        # Overlay (drawn first): surface_hs yes, ground_rp lacks
+        # s_ground_rp, snow_hs yes -> 2 faint lines.  Current:
+        # surface_hs and ground_rp (DOC only); snow_hs has no species
+        # column and is skipped -> 2 lines.
+        assert len(lines) == 4
+        assert [line.get_alpha() for line in lines[:2]] == [0.5, 0.5]
+        assert [alpha(line) for line in lines[2:]] == [1.0, 1.0]
+        # ground_rp's current mass uses the DOC column only.
+        expected: pd.Series = rt_sim["DOC_ground_rp"] * hydro_sim[
+            "s_ground_rp"
+        ]
+        expected = expected.loc[
+            (expected.index >= window[0]) & (expected.index <= window[1])
+        ]
+        np.testing.assert_allclose(
+            np.asarray(lines[3].get_ydata()), np.asarray(expected)
+        )
+        # The legend carries only the zones the current frame draws.
+        legend: Legend = fig.legends[0]
+        assert [text.get_text() for text in legend.get_texts()] == [
+            "Surface (HS)",
+            "Ground (RP)",
+        ]
+
+
 class TestRateFigure:
     """The single-mineral reaction-rate figure on synthetic data."""
 
