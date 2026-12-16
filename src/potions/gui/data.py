@@ -69,6 +69,7 @@ from potions.gui.model_specs import (
 )
 from potions.gui.network_specs import DEFAULT_NETWORK_KEY, get_network_spec
 from potions.hydro_model import HydrologicalModel
+from potions.utils import ZERO_CONC
 from scipy.optimize import root_scalar
 
 # ==== Constants ==== #
@@ -1680,17 +1681,31 @@ def arr_to_results(
         **{name: init_aq_conc for name in network.secondary_names},
     }
 
+    # The snow zones are frozen — nothing flows into them, and neither
+    # reactions nor speciation run inside them — so whatever they are
+    # seeded with is what their meltwater carries for the whole run.
+    # Snow is precipitation, and this model's precipitation is
+    # chemistry-free, so the pack is seeded with chemistry-free water;
+    # seeding it with the measured river chemistry would make the pack
+    # an inexhaustible solute source.
+    snow_zones: set[str] = set(input_data.spec.snow_zones)
+
     # Construct the initial state
     init_state: dict[str, pt.ChemicalState] = {}
     init_idx: int = 0
     for zone_name, zone_config in input_data.zone_configs.items():
         init_i: pt.ChemicalState = pt.ChemicalState()
+        is_snow: bool = zone_name in snow_zones
 
         for prim_name in network.primary_names:
-            init_i.primary[prim_name] = primary_init[prim_name]
+            init_i.primary[prim_name] = (
+                ZERO_CONC if is_snow else primary_init[prim_name]
+            )
 
         for sec_name in network.secondary_names:
-            init_i.secondary[sec_name] = init_aq_conc
+            init_i.secondary[sec_name] = (
+                ZERO_CONC if is_snow else init_aq_conc
+            )
 
         if zone_config.do_reactions:
             for min_name in network.mineral_names:

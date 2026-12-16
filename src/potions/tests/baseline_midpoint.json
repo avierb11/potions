@@ -1,33 +1,33 @@
 {
   "hydro_sim_sha256": "20618adfff7dd9ec819b6126f606ab61dcca933b0de6d0954aeacf87e91da048",
-  "note": "Concentration-row objectives of the default GUI midpoint run, re-recorded for the area-weighted solute coupling fix: the reactive-transport driver now crosses zone edges with the area-weighted matrices (s_d / s_r) instead of the 0/1 adjacency, which is what a conservative tracer requires at this catchment's calibrated 0.6 / 0.4 hillslope-riparian split.  Only the riparian-fed rows move (the GUI geometry's single non-zero lateral edge is ground_hs -> ground_rp, and the river takes its concentration from ground_rp); hydro_sim_sha256 is unchanged, proving the hydrology is untouched.  Proof and localization: tests/test_rt_mass_conservation.py plus the ledger files gui_probe_base.txt / gui_probe_head.txt.",
+  "note": "Concentration-row objectives of the default GUI midpoint run, re-recorded for the snow-seeding fix: the frozen snow zones are now seeded with chemistry-free water (ZERO_CONC) instead of the measured river chemistry, so their meltwater no longer injects solute into the catchment (it had created ~15 mol/m^2 of phantom mass in the investigation run).  Only the reactive rows move; hydro_sim_sha256 is unchanged, proving the hydrology is untouched.  Proof: tests/test_data_record.py (TestSnowInitialSeeding) plus the ledger's mass-budget verification.",
   "rt_objectives": {
     "Ca++": {
-      "bias": 2.5375855714968516,
-      "kge": -5.3322330640274735,
-      "log_kge": -4.692218058276584,
-      "log_nse": -205.04126831139064,
-      "nse": -212.56880107311594,
-      "r_squared": 0.0018606193719919739,
-      "spearman_rho": 0.07528287768190253
+      "bias": 1.8678674560961266,
+      "kge": -4.311434466195648,
+      "log_kge": -3.8782464942691286,
+      "log_nse": -120.3441534671135,
+      "nse": -124.01456024147264,
+      "r_squared": 0.0029066002298902727,
+      "spearman_rho": 0.09924863129575248
     },
     "DIC": {
-      "bias": 3.0861356209247566,
-      "kge": -6.38232460048649,
-      "log_kge": -5.478022190157677,
-      "log_nse": -420.01656001327734,
-      "nse": -449.92600005184386,
-      "r_squared": 0.0012539303226149622,
-      "spearman_rho": 0.03625358053899998
+      "bias": 2.1605981018478126,
+      "kge": -4.642809917726319,
+      "log_kge": -4.077949361132331,
+      "log_nse": -217.1017555231274,
+      "nse": -228.8036101200184,
+      "r_squared": 0.00023101348903410623,
+      "spearman_rho": 0.06552694333555362
     },
     "DOC": {
-      "bias": 43.08933605166873,
-      "kge": -45.855674234682176,
-      "log_kge": -27.27503221889796,
-      "log_nse": -5678.864092578042,
-      "nse": -5926.761916103405,
-      "r_squared": 0.002704531594436033,
-      "spearman_rho": 0.1139512008014295
+      "bias": 42.52375108051947,
+      "kge": -45.310470269285204,
+      "log_kge": -27.033255657823045,
+      "log_nse": -5539.191035850052,
+      "nse": -5778.221005924856,
+      "r_squared": 0.0026119102159921754,
+      "spearman_rho": 0.11196471093691272
     }
   }
 }

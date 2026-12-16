@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from ..common_types import ChemicalState
 from ..gui import data as gui_data
 from ..gui import model_pool
 from ..gui import model_specs
@@ -40,6 +41,7 @@ from ..reactive_transport.common_networks import (
     get_chloride_network,
     get_soc_calcite_network,
 )
+from ..utils import ZERO_CONC
 
 
 # ------------------------------------------------------------------ #
@@ -971,6 +973,69 @@ class TestNoneSafeRunBuilders:
         assert len(seen) == 1
         assert seen[0]["meas_streamflow"] is input_data.q_meas
         assert seen[0]["meas_river_conc"] is input_data.conc_df
+
+
+# ------------------------------------------------------------------ #
+# Snow initial-state seeding
+# ------------------------------------------------------------------ #
+
+
+class TestSnowInitialSeeding:
+    """The snow zone is seeded with chemistry-free water.
+
+    A snow zone is frozen: nothing flows into it (it sits at the top of
+    the stack), and neither reactions nor speciation run inside it, so
+    its aqueous concentration stays constant for the whole simulation.
+    Snow is precipitation, and this model's precipitation is
+    chemistry-free (``precip_conc`` is filled with ``ZERO_CONC``).
+    Seeding the pack with the measured river chemistry would turn it
+    into an inexhaustible solute source — every spring the meltwater
+    would carry chemistry the pack never received.  The run builder
+    therefore seeds the snow zones' aqueous species at ``ZERO_CONC``
+    and leaves the non-snow zones' measured seeding untouched.
+    """
+
+    def test_snow_zones_seeded_chemistry_free(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every snow zone's aqueous species are seeded at
+        ``ZERO_CONC``, while every non-snow zone keeps at least one
+        non-zero aqueous concentration (its measured seeding)."""
+        input_data: gui_data.GuiInputData = gui_data.load_input_data()
+
+        seen_init: list[dict[str, ChemicalState]] = []
+
+        def fake_run_both_models(
+            self: object,
+            *,
+            init_conc: dict[str, ChemicalState],
+            **_kwargs: object,
+        ) -> object:
+            seen_init.append(init_conc)
+            return SimpleNamespace(hydro=None, reactive_transport=None)
+
+        monkeypatch.setattr(Model, "run_both_models", fake_run_both_models)
+
+        gui_data.arr_to_results(midpoint_vector(input_data), input_data)
+
+        assert len(seen_init) == 1
+        init_conc: dict[str, ChemicalState] = seen_init[0]
+        snow_zones: set[str] = set(input_data.spec.snow_zones)
+        assert snow_zones, "the model structure must carry snow zones"
+
+        for zone_name, state in init_conc.items():
+            aqueous: list[float] = [
+                *state.primary.values(),
+                *state.secondary.values(),
+            ]
+            if zone_name in snow_zones:
+                assert all(
+                    conc == ZERO_CONC for conc in aqueous
+                ), f"snow zone {zone_name} must be seeded chemistry-free"
+            else:
+                assert any(
+                    conc != ZERO_CONC for conc in aqueous
+                ), f"non-snow zone {zone_name} must keep its measured seeding"
 
 
 # ------------------------------------------------------------------ #

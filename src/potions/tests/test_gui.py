@@ -316,33 +316,45 @@ def midpoint_vector(input_data: gui_data.GuiInputData) -> np.ndarray:
 # weighted lateral one.  Mass balance for this exact split is proven
 # independently by tests/test_rt_mass_conservation.py
 # (test_uniform_tracer_is_conserved_at_the_catchment_proportion_split).
+#
+# Re-recorded a third time for the snow-seeding fix.  The snow
+# zones are frozen (no inflow, no reactions, no speciation), so
+# their seed is what the meltwater carries all run long.  They
+# were seeded with the measured river chemistry, an inexhaustible
+# solute source that created ~15 mol/m^2 of phantom mass in the
+# investigation run; they are now seeded with chemistry-free
+# water (ZERO_CONC), matching this model's chemistry-free
+# precipitation (tests/test_data_record.py,
+# TestSnowInitialSeeding).  The hydrology is bit-identical; the
+# reactive rows move because the meltwater no longer injects
+# solute into the catchment.
 RECORDED_RT_OBJECTIVES: dict[str, dict[str, float]] = {
     "DOC": {
-        "kge": -45.855674234682176,
-        "log_kge": -27.27503221889796,
-        "nse": -5926.761916103405,
-        "log_nse": -5678.864092578042,
-        "bias": 43.08933605166873,
-        "spearman_rho": 0.1139512008014295,
-        "r_squared": 0.002704531594436033
+        "kge": -45.310470269285204,
+        "log_kge": -27.033255657823045,
+        "nse": -5778.221005924856,
+        "log_nse": -5539.191035850052,
+        "bias": 42.52375108051947,
+        "spearman_rho": 0.11196471093691272,
+        "r_squared": 0.0026119102159921754
     },
     "DIC": {
-        "kge": -6.38232460048649,
-        "log_kge": -5.478022190157677,
-        "nse": -449.92600005184386,
-        "log_nse": -420.01656001327734,
-        "bias": 3.0861356209247566,
-        "spearman_rho": 0.03625358053899998,
-        "r_squared": 0.0012539303226149622
+        "kge": -4.642809917726319,
+        "log_kge": -4.077949361132331,
+        "nse": -228.8036101200184,
+        "log_nse": -217.1017555231274,
+        "bias": 2.1605981018478126,
+        "spearman_rho": 0.06552694333555362,
+        "r_squared": 0.00023101348903410623
     },
     "Ca++": {
-        "kge": -5.3322330640274735,
-        "log_kge": -4.692218058276584,
-        "nse": -212.56880107311594,
-        "log_nse": -205.04126831139064,
-        "bias": 2.5375855714968516,
-        "spearman_rho": 0.07528287768190253,
-        "r_squared": 0.0018606193719919739
+        "kge": -4.311434466195648,
+        "log_kge": -3.8782464942691286,
+        "nse": -124.01456024147264,
+        "log_nse": -120.3441534671135,
+        "bias": 1.8678674560961266,
+        "spearman_rho": 0.09924863129575248,
+        "r_squared": 0.0029066002298902727
     },
 }
 
@@ -355,33 +367,37 @@ RECORDED_RT_OBJECTIVES: dict[str, dict[str, float]] = {
 # for the reason given above RECORDED_RT_OBJECTIVES; the rank-order
 # metrics (`spearman_rho`) are unchanged, since the riparian and
 # river series moved by a smooth factor rather than reshuffling.
+#  Re-recorded again for the snow-seeding fix, for the reason given
+#  above RECORDED_RT_OBJECTIVES; the `spearman_rho` rows are again
+#  unchanged, since removing the snow solute source shifts the
+#  mass-flux levels without reshuffling their rank order.
 RECORDED_LOAD_OBJECTIVES: dict[str, dict[str, float]] = {
     "DOC load": {
-        "kge": -0.26855852680952874,
-        "log_kge": -0.2108655860088111,
-        "nse": -0.054289193764621047,
-        "log_nse": -0.05475838155169854,
-        "bias": -0.24149364037513044,
+        "kge": -0.2730298642237463,
+        "log_kge": -0.21319902869944496,
+        "nse": -0.05509730646513855,
+        "log_nse": -0.05555300190519641,
+        "bias": -0.25081721564932224,
         "spearman_rho": 0.14126084138727255,
-        "r_squared": 0.000982679003999578
+        "r_squared": 0.0009304812597132141
     },
     "Ca++ load": {
-        "kge": -0.6275576347528626,
-        "log_kge": -0.3558711491381341,
-        "nse": -0.5454165385996139,
-        "log_nse": -0.5687885690315051,
-        "bias": -0.8973675561353249,
+        "kge": -0.6503153121426639,
+        "log_kge": -0.3722285150180882,
+        "nse": -0.5681849898518458,
+        "log_nse": -0.593023439812131,
+        "bias": -0.9153741103906327,
         "spearman_rho": -0.017171064763052114,
-        "r_squared": 0.0002420711773517262
+        "r_squared": 5.637858541893762e-06
     },
     "DIC load": {
-        "kge": -0.643224257758966,
-        "log_kge": -0.3720404591627071,
-        "nse": -0.4110233284567093,
-        "log_nse": -0.44207902605719274,
-        "bias": -0.8796979254803947,
+        "kge": -0.6732656223257936,
+        "log_kge": -0.3945190281243094,
+        "nse": -0.4369066371439301,
+        "log_nse": -0.4712941922281435,
+        "bias": -0.9063621843853867,
         "spearman_rho": -0.004802840404026094,
-        "r_squared": 3.050208830759815e-07
+        "r_squared": 0.0003474555171830073
     },
 }
 
@@ -406,6 +422,13 @@ def load_baseline() -> Any:
     stability; the physical guard that the coupling is area-consistent
     lives in tests/test_rt_mass_conservation.py, which is
     parameter-free.
+
+    It was re-recorded a third time for the snow-seeding fix, again
+    together with `RECORDED_RT_OBJECTIVES`: with the snow zones now
+    seeded chemistry-free, the Ca++ and DIC KGEs moved further than
+    the deliberately loose band can absorb (DOC stayed inside it, but
+    the fixture is re-recorded wholesale so it stays an exact record
+    of the current run).  `hydro_sim_sha256` is unchanged.
     """
     path: Path = Path(__file__).parent / "baseline_midpoint.json"
     return json.loads(path.read_text())
