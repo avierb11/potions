@@ -862,6 +862,10 @@ class BoundsDialog(QDialog):
     current lower and upper bounds, an optional hint line, a "make
     static" checkbox, and OK / Cancel buttons.
 
+    The spin boxes are lenient (`LenientSpin`), like the free-cell
+    value boxes: out-of-range and partial text survives typing and
+    clamps into the range on commit.
+
     With the checkbox unchecked, OK stays disabled until the two
     bounds form a strict range (lower < upper); the check runs on
     every change of either spin box.  Checking the box disables
@@ -915,7 +919,8 @@ class BoundsDialog(QDialog):
             row: QHBoxLayout = QHBoxLayout()
             row.setSpacing(6)
             caption_label: QLabel = QLabel(caption)
-            spin: QDoubleSpinBox = QDoubleSpinBox()
+            spin: QDoubleSpinBox = LenientSpin()
+            spin.setKeyboardTracking(False)
             spin.setRange(BOUND_RANGE_MIN, BOUND_RANGE_MAX)
             spin.setDecimals(BOUND_DECIMALS)
             spin.setValue(bound)

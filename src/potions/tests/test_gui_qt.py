@@ -5968,6 +5968,71 @@ class TestBoundsDialog:
             dialog.deleteLater()
             pump()
 
+    def test_bounds_dialog_accepts_partial_float(
+        self, qapp: QApplication
+    ) -> None:
+        """
+        The dialog's spin boxes are lenient like a free cell's value
+        box: out-of-range text survives typing and clamps to the
+        range on commit, a partial float ("1e") is accepted while
+        typing, and OK accepts the resulting range.  (The obvious
+        trailing-dot input "0." is already accepted by the base
+        QDoubleValidator, so the test uses the inputs that actually
+        distinguish the lenient spin: out-of-range digits and a
+        partial exponent.)
+        """
+        dialog = gui_param_panel.BoundsDialog(
+            "Edit range — Test parameter",
+            0.25,
+            0.95,
+            "Current range: 0.25000 to 0.95000.",
+            0.6,
+        )
+        try:
+            line = dialog._min_spin.lineEdit()
+            assert line is not None
+
+            # Out-of-range text survives typing — the base
+            # QDoubleSpinBox clamps it to "200000" keystroke-wise.
+            type_text(line, "2000000")
+            assert line.text() == "2000000"
+            assert dialog._min_spin.hasAcceptableInput()
+
+            # The commit clamps the surviving text into the range.
+            press_return(line)
+            assert dialog._min_spin.value() == pytest.approx(
+                gui_param_panel.BOUND_RANGE_MAX
+            )
+
+            # A partial float survives typing — the base validator
+            # rejects the "e" keystroke, leaving "1".  Partial text
+            # is Intermediate: it is kept while typing but discarded
+            # on commit (the value stays the last committed one),
+            # exactly like the free-cell value box.
+            type_text(line, "1e")
+            assert line.text() == "1e"
+            press_return(line)
+            assert dialog._min_spin.value() == pytest.approx(
+                gui_param_panel.BOUND_RANGE_MAX
+            )
+
+            # A complete float restores a valid range (lower <
+            # upper), re-enabling OK.
+            type_text(line, "-3.")
+            assert dialog._min_spin.hasAcceptableInput()
+            press_return(line)
+            assert dialog._min_spin.value() == pytest.approx(-3.0)
+            assert dialog._ok_button.isEnabled()
+
+            # OK accepts; run() would return these spin values.
+            dialog._ok_button.click()
+            assert dialog.result() == QDialog.DialogCode.Accepted
+            assert dialog._min_spin.value() == pytest.approx(-3.0)
+            assert dialog._max_spin.value() == pytest.approx(0.95)
+        finally:
+            dialog.deleteLater()
+            pump()
+
 
 # ------------------------------------------------------------------ #
 # The toolbar's *Gradients* action: the finite-difference jobs
