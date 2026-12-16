@@ -3119,13 +3119,20 @@ class TestMaximizeChord:
         finally:
             close_window(win)
 
-    def test_single_up_keeps_spinbox_behavior(
+    def test_single_up_navigates_and_chord_still_maximizes(
         self,
         qapp: QApplication,
         input_data: gui_data.GuiInputData,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """A lone Up navigates the focused cell; Home+Up maximizes.
+
+        The focused parameter cell takes the arrow keys over (the
+        navigation design), so a lone Up moves the focus instead of
+        stepping the spin box; the maximize chord, checked at the
+        application level, still wins over the cell.
+        """
         calls: list[np.ndarray] = []
         win = make_window(
             input_data,
@@ -3146,18 +3153,25 @@ class TestMaximizeChord:
             spin.setFocus()
             pump()
 
-            # A lone Up still steps the spin box (the chord filter
-            # only ever consumes the *second* key of the pair).
+            # A lone Up is no longer a value step: the focused cell
+            # takes the arrow keys over and moves the focus to the
+            # nearest cell (the approved navigation design).  The
+            # value is untouched and the window does not maximize.
             before: float = spin.value()
             key_press(spin, Qt.Key.Key_Up)
             key_release(spin, Qt.Key.Key_Up)
-            assert spin.value() == pytest.approx(before + spin.singleStep())
+            focus = qapp.focusWidget()
+            assert focus is not None
+            assert focus is not spin
+            assert win._param_panel.isAncestorOf(focus)
+            assert spin.value() == before
             assert not win.isMaximized()
 
             # With Home held, Up is the chord: it maximizes the window
-            # and is consumed (the spin box does not step on it).  The
-            # lone Home itself is not the chord and reaches the spin
-            # box, which Qt moves to its minimum.
+            # and is consumed before any cell sees it (the spin box
+            # does not step on it).  The lone Home itself is not the
+            # chord and reaches the spin box, which Qt moves to its
+            # minimum.
             key_press(spin, Qt.Key.Key_Home)
             value_after_home: float = spin.value()
             key_press(spin, Qt.Key.Key_Up)
@@ -5510,6 +5524,258 @@ class TestFreeCellFocusFrame:
             pump()
             assert not first._has_focus()
             assert second._has_focus()
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+
+# ------------------------------------------------------------------ #
+# Arrow-key navigation between parameter cells
+# ------------------------------------------------------------------ #
+
+
+class TestCellNavigation:
+    """
+    The arrow keys move focus between the parameter cells: to the
+    nearest cell in the pressed direction, across group boundaries,
+    wrapping at the ends, with pinned cells as navigation targets.
+    Enter commits a free cell's typed value (clamped) and opens its
+    range dialog; on a pinned cell it opens the unlock dialog.
+    """
+
+    @staticmethod
+    def _make_panel(
+        input_data: gui_data.GuiInputData,
+    ) -> gui_param_panel.ParamPanel:
+        return gui_param_panel.ParamPanel(
+            input_data, gui_data.default_plot_selection()
+        )
+
+    @staticmethod
+    def _free_cell(
+        panel: gui_param_panel.ParamPanel, key: str
+    ) -> gui_param_panel.FreeCell:
+        row = panel._rows[key]
+        assert isinstance(row, gui_param_panel.FreeCell)
+        return row
+
+    @staticmethod
+    def _pinned_cell(
+        panel: gui_param_panel.ParamPanel, key: str
+    ) -> gui_param_panel.PinnedCell:
+        row = panel._rows[key]
+        assert isinstance(row, gui_param_panel.PinnedCell)
+        return row
+
+    @staticmethod
+    def _focus_free_cell(
+        cell: gui_param_panel.FreeCell, qapp: QApplication
+    ) -> None:
+        """Focus a free cell's spin box, its focus widget, and check."""
+        cell._spin.setFocus()
+        pump()
+        assert qapp.focusWidget() is cell._spin
+
+    def test_right_arrow_moves_to_nearest_cell_in_row(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Right moves to the next cell of the same grid row."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            source = self._free_cell(panel, "surface_hs.fc")
+            target = self._free_cell(panel, "surface_hs.lp")
+            self._focus_free_cell(source, qapp)
+
+            key_press(source._spin, Qt.Key.Key_Right)
+
+            assert qapp.focusWidget() is target._spin
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_down_arrow_moves_to_cell_below(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Down moves to the cell directly below, in the next row."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            source = self._free_cell(panel, "surface_hs.fc")
+            target = self._free_cell(panel, "surface_rp.fc")
+            self._focus_free_cell(source, qapp)
+
+            key_press(source._spin, Qt.Key.Key_Down)
+
+            assert qapp.focusWidget() is target._spin
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_left_arrow_from_leftmost_cell_wraps_to_last(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Left from the leftmost cell wraps to the panel's last cell."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            # The initial-state group reaches one column further left
+            # than any other cell, so its first cell has no cell to
+            # its left: Left wraps to the last cell in the panel.
+            source = self._free_cell(panel, "initial_state.surface_hs_x")
+            target = self._free_cell(panel, "initial_state.ground_rp_x")
+            self._focus_free_cell(source, qapp)
+
+            key_press(source._spin, Qt.Key.Key_Left)
+
+            assert qapp.focusWidget() is target._spin
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_up_arrow_from_first_cell_wraps_to_last(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Up from the panel's first cell wraps to its last cell."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            # The hydrology group's first cell sits above every other
+            # cell, so Up wraps to the last cell in the panel.
+            source = self._free_cell(panel, "snow_hs.tt")
+            target = self._free_cell(panel, "initial_state.ground_rp_x")
+            self._focus_free_cell(source, qapp)
+
+            key_press(source._spin, Qt.Key.Key_Up)
+
+            assert qapp.focusWidget() is target._spin
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_navigation_crosses_group_boundaries(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Down from the hydrology group's last cell reaches a pinned
+        cell of the reactive-transport group."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            source = self._pinned_cell(panel, "ground_rp.alpha")
+            target = self._pinned_cell(
+                panel, "snow_hs.passive_water_storage"
+            )
+            source.setFocus()
+            pump()
+            assert qapp.focusWidget() is source
+
+            key_press(source, Qt.Key.Key_Down)
+
+            assert qapp.focusWidget() is target
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_enter_on_focused_cell_opens_bounds_dialog(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Enter on a focused free cell opens its range dialog."""
+        records = install_bounds_stub(monkeypatch, None)
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            cell = self._free_cell(panel, "proportion.1")
+            self._focus_free_cell(cell, qapp)
+
+            key_press(cell._spin, Qt.Key.Key_Return)
+
+            assert len(records) == 1
+            record = records[0]
+            assert record["lo"] == pytest.approx(0.25)
+            assert record["hi"] == pytest.approx(0.95)
+            title = record["title"]
+            assert isinstance(title, str)
+            assert title.startswith("Edit range")
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_pinned_cell_receives_focus_and_enter_emits_unlock(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Right lands on a pinned cell; its Enter opens the unlock dialog."""
+        records = install_bounds_stub(monkeypatch, None)
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            neighbour = self._free_cell(panel, "ground_hs.k")
+            pinned = self._pinned_cell(panel, "ground_hs.alpha")
+            self._focus_free_cell(neighbour, qapp)
+
+            key_press(neighbour._spin, Qt.Key.Key_Right)
+
+            # Pinned cells are navigation targets, not skipped.
+            assert qapp.focusWidget() is pinned
+
+            key_press(pinned, Qt.Key.Key_Return)
+
+            assert len(records) == 1
+            hint = records[0]["hint"]
+            assert isinstance(hint, str)
+            assert "pinned" in hint
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_typing_then_enter_commits_then_opens_dialog(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Enter commits the typed value (clamped) before the dialog opens."""
+        records = install_bounds_stub(monkeypatch, None)
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            cell = self._free_cell(panel, "proportion.1")
+            line = cell._spin.lineEdit()
+            assert line is not None
+            self._focus_free_cell(cell, qapp)
+
+            type_text(line, "999")
+            assert cell.value() == pytest.approx(0.6)
+
+            press_return(cell._spin)
+
+            # The commit ran first: the clamped value is recorded ...
+            assert cell.value() == pytest.approx(0.95)
+            assert panel._values["proportion.1"] == pytest.approx(0.95)
+            # ... and only then the dialog opened, prefilled with it.
+            assert len(records) == 1
+            assert records[0]["value"] == pytest.approx(0.95)
         finally:
             panel.close()
             panel.deleteLater()

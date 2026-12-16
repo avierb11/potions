@@ -56,9 +56,19 @@ import re
 from typing import Final, NamedTuple, Sequence
 
 import pandas as pd
-from PySide6.QtCore import QDate, QDateTime, QEvent, QMargins, QObject, Qt, Signal
+from PySide6.QtCore import (
+    QDate,
+    QDateTime,
+    QEvent,
+    QMargins,
+    QPoint,
+    QObject,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPaintEvent,
@@ -153,6 +163,36 @@ MINERAL_LABEL_INDENT: Final[int] = 32
 GRID_STYLES: Final[dict[str, tuple[str, str, str]]] = {
     HYDRO_THEME.name: ("#F7FAFC", "#E2EBF5", "#C6D5E4"),
     RT_THEME.name: ("#FEF9F8", "#F6E1DD", "#E2C6C1"),
+}
+
+# The four arrow keys, which move the keyboard focus between the
+# parameter cells (all four navigate: the value box is edited by
+# typing digits and committing with Enter, not by stepping with the
+# arrows).  Shared by the free and pinned cell key handling.
+_NAV_KEYS: Final[frozenset[Qt.Key]] = frozenset(
+    {
+        Qt.Key.Key_Left,
+        Qt.Key.Key_Right,
+        Qt.Key.Key_Up,
+        Qt.Key.Key_Down,
+    }
+)
+
+# The keys that commit a free cell's typed value and open its range
+# dialog (the numeric keypad's Enter included).
+_COMMIT_KEYS: Final[frozenset[Qt.Key]] = frozenset(
+    {Qt.Key.Key_Return, Qt.Key.Key_Enter}
+)
+
+# The direction each navigation key moves the focus, as (x, y) in the
+# panel's coordinates.  Right and Down are the forward directions — a
+# miss at the panel's end wraps the focus to its first cell — and
+# Left and Up the backward ones, which wrap to its last.
+_NAV_DIRECTIONS: Final[dict[int, tuple[int, int]]] = {
+    int(Qt.Key.Key_Left): (-1, 0),
+    int(Qt.Key.Key_Right): (1, 0),
+    int(Qt.Key.Key_Up): (0, -1),
+    int(Qt.Key.Key_Down): (0, 1),
 }
 
 
@@ -270,11 +310,19 @@ class FreeCell(QWidget):
     on the cell emits `edit_requested`, which the panel answers by
     opening the dialog that edits both ends of the range.
 
+    The cell's spin box takes the keyboard focus: the four arrow keys
+    move the focus between the parameter cells (emitting
+    `navigate_requested`, which the panel answers by focusing the
+    nearest cell), and Enter commits the typed value — clamped into
+    the range — before emitting `edit_requested`.
+
     Signals:
         value_changed: Emitted with the parameter key whenever the
             value changes.
         edit_requested: Emitted with the parameter key when the
-            cell is double-clicked.
+            cell is double-clicked or Enter is pressed on it.
+        navigate_requested: Emitted with the pressed arrow key's code
+            when an arrow key moves the focus off this cell.
 
     Args:
         key: The parameter's bounds key.
@@ -290,6 +338,7 @@ class FreeCell(QWidget):
 
     value_changed = Signal(str)
     edit_requested = Signal(str)
+    navigate_requested = Signal(int)
 
     def __init__(
         self,
@@ -351,6 +400,12 @@ class FreeCell(QWidget):
             # cell's double-click handler, so the line edit is
             # watched for one (see `eventFilter`).
             self._line_edit.installEventFilter(self)
+        # The spin box is the cell's focus widget and takes the key
+        # events: the arrows navigate and Enter commits, so it is
+        # watched too (see `eventFilter`).  A receiver-level filter
+        # runs before the spin box's own key handling, which would
+        # otherwise consume the arrows to step the value.
+        self._spin.installEventFilter(self)
         # The symbol label swallows double-clicks the same way
         # (its selectable text eats the click), so it is watched
         # too (see `eventFilter`).
@@ -430,20 +485,71 @@ class FreeCell(QWidget):
         """
         Open the range dialog when the spin box's line edit or the
         symbol label is double-clicked (a click in either never
-        reaches the cell's double-click handler).
+        reaches the cell's double-click handler), and take over the
+        spin box's keyboard while it holds the focus: the arrow keys
+        move the focus to the nearest cell and Enter commits the
+        typed value before the range dialog opens (see
+        `_on_spin_key_event`).
 
         Args:
             watched: The object the event was delivered to.
             event: The event itself.
 
         Returns:
-            Always False: the event keeps propagating.
+            True when the event was consumed (the navigation and
+            commit keys of the focused spin box), False otherwise.
         """
+        if watched is self._spin:
+            return self._on_spin_key_event(event)
         if (
             watched is self._line_edit
             or watched is self._symbol
         ) and event.type() == QEvent.Type.MouseButtonDblClick:
             self.edit_requested.emit(self._key)
+        return False
+
+    def _on_spin_key_event(self, event: QEvent) -> bool:
+        """
+        Handle one keyboard event delivered to the spin box.
+
+        The receiver-level filter runs before the spin box's own key
+        handling, so while the spin box holds the focus the navigation
+        and commit keys never reach it: the arrow keys move the focus
+        to the nearest cell instead of stepping the value, and Enter
+        commits the typed value — clamped into the range, like the
+        spin box's own Return handling — before the range dialog
+        opens.  Accepting the shortcut override of those keys also
+        keeps window-level shortcuts (the figure-flip actions) from
+        firing on them.  Without the focus the events propagate
+        untouched, so an unfocused spin box keeps its default
+        behaviour.
+
+        Args:
+            event: The event itself.
+
+        Returns:
+            True when the event was consumed, False otherwise.
+        """
+        if not self._spin.hasFocus():
+            return False
+        if event.type() in (
+            QEvent.Type.ShortcutOverride,
+            QEvent.Type.KeyPress,
+        ):
+            assert isinstance(event, QKeyEvent)
+            key: int = event.key()
+            if event.type() == QEvent.Type.ShortcutOverride:
+                if key in _NAV_KEYS or key in _COMMIT_KEYS:
+                    event.accept()
+                    return True
+                return False
+            if key in _NAV_KEYS:
+                self.navigate_requested.emit(key)
+                return True
+            if key in _COMMIT_KEYS:
+                self._spin.interpretText()
+                self.edit_requested.emit(self._key)
+                return True
         return False
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -485,7 +591,17 @@ class PinnedCell(QWidget):
     `unlock_requested`, which the panel answers by opening the
     range dialog and converting the cell into a free cell.
 
-    Like a free cell, the group that hosts it draws the grid.
+    Like a free cell, the group that hosts it draws the grid.  The
+    cell takes the keyboard focus itself: the four arrow keys move
+    the focus between the parameter cells (emitting
+    `navigate_requested`, which the panel answers by focusing the
+    nearest cell), and Enter emits `unlock_requested`.
+
+    Signals:
+        unlock_requested: Emitted with the parameter key when the
+            cell is double-clicked or Enter is pressed on it.
+        navigate_requested: Emitted with the pressed arrow key's code
+            when an arrow key moves the focus off this cell.
 
     Args:
         key: The parameter's bounds key.
@@ -497,6 +613,7 @@ class PinnedCell(QWidget):
     """
 
     unlock_requested = Signal(str)
+    navigate_requested = Signal(int)
 
     def __init__(
         self,
@@ -564,6 +681,46 @@ class PinnedCell(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
             painter.end()
+
+    def event(self, event: QEvent) -> bool:
+        """
+        Veto the shortcut handling of the navigation and commit keys
+        while this cell is the focus widget, so window-level
+        shortcuts never fire on them and the keys reach the cell's
+        own key handling instead.
+
+        Args:
+            event: The event itself.
+
+        Returns:
+            True when the event was consumed, False otherwise.
+        """
+        if event.type() == QEvent.Type.ShortcutOverride:
+            assert isinstance(event, QKeyEvent)
+            key: int = event.key()
+            if key in _NAV_KEYS or key in _COMMIT_KEYS:
+                event.accept()
+                return True
+        return super().event(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        """
+        Handle the keyboard: the arrow keys move the focus to the
+        nearest cell (emitting `navigate_requested`), and Enter opens
+        the unlock dialog (emitting `unlock_requested`).  Any other
+        key keeps the default handling.
+
+        Args:
+            event: The event itself.
+        """
+        key: int = event.key()
+        if key in _NAV_KEYS:
+            self.navigate_requested.emit(key)
+            return
+        if key in _COMMIT_KEYS:
+            self.unlock_requested.emit(self._key)
+            return
+        super().keyPressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """
@@ -1938,6 +2095,7 @@ class ParamPanel(QScrollArea):
                 key, symbol, label, self._values[key]
             )
             pinned_cell.unlock_requested.connect(self._on_unlock_requested)
+            self._connect_navigation(pinned_cell)
             self._rows[key] = pinned_cell
         else:
             free_cell: FreeCell = FreeCell(
@@ -1945,6 +2103,7 @@ class ParamPanel(QScrollArea):
             )
             free_cell.value_changed.connect(self._on_value_changed)
             free_cell.edit_requested.connect(self._on_bounds_edit)
+            self._connect_navigation(free_cell)
             self._rows[key] = free_cell
         return self._rows[key]
 
@@ -2204,6 +2363,79 @@ class ParamPanel(QScrollArea):
         """Whether the *Overlay previous results* checkbox is on."""
         return self._history_overlay_checkbox.isChecked()
 
+    def _connect_navigation(self, cell: FreeCell | PinnedCell) -> None:
+        """
+        Route a cell's navigation requests to `_navigate`.
+
+        The signal carries only the pressed key, so the lambda binds
+        the requesting cell: each connection captures its own cell.
+
+        Args:
+            cell: The cell whose `navigate_requested` is connected.
+        """
+        cell.navigate_requested.connect(
+            lambda key: self._navigate(cell, key)
+        )
+
+    def _navigate(self, cell: FreeCell | PinnedCell, key: int) -> None:
+        """
+        Move the keyboard focus to the parameter cell nearest to
+        `cell` in the direction of `key`.
+
+        The nearest cell is the one whose centre lies furthest along
+        the direction and least to its side: a cell qualifies when it
+        lies in front of the source — its centre is further along the
+        direction — and within twice the side distance (a widening
+        cone around the direction), and of the qualifying cells the
+        one with the smallest combined distance wins, ties going to
+        the cell that comes first in the panel's reading order.  When
+        no cell qualifies — at the panel's ends — the focus wraps to
+        the panel's first cell for the forward directions (Right,
+        Down) and to its last cell for the backward ones (Left, Up).
+        The target is scrolled into view and both cells repaint, so
+        the focus frame follows the focus.
+
+        Args:
+            cell: The cell that currently holds the focus.
+            key: The pressed navigation key's code.
+        """
+        direction: tuple[int, int] | None = _NAV_DIRECTIONS.get(key)
+        if direction is None:
+            return
+        dx, dy = direction
+        source: QPoint = cell.mapTo(self, cell.rect().center())
+        target: FreeCell | PinnedCell | None = None
+        best: float = float("inf")
+        for candidate in self._rows.values():
+            if candidate is cell:
+                continue
+            centre: QPoint = candidate.mapTo(
+                self, candidate.rect().center()
+            )
+            delta_x: float = centre.x() - source.x()
+            delta_y: float = centre.y() - source.y()
+            forward: float = delta_x * dx + delta_y * dy
+            if forward <= 0:
+                continue
+            sideways: float = abs(delta_x * dy - delta_y * dx)
+            if sideways > 2 * forward:
+                continue
+            distance: float = forward + sideways
+            if distance < best:
+                best = distance
+                target = candidate
+        if target is None:
+            reading_order: list[str] = list(self._rows)
+            wrap: str = reading_order[0] if dx + dy > 0 else reading_order[-1]
+            target = self._rows[wrap]
+        if isinstance(target, FreeCell):
+            target._spin.setFocus()
+        else:
+            target.setFocus()
+        self.ensureWidgetVisible(target)
+        cell.update()
+        target.update()
+
     def _on_value_changed(self, key: str) -> None:
         """Record a free cell's new value and re-emit it to the window."""
         cell: FreeCell | PinnedCell = self._rows[key]
@@ -2247,6 +2479,7 @@ class ParamPanel(QScrollArea):
             )
             group.replace_widget(cell, pinned)
             pinned.unlock_requested.connect(self._on_unlock_requested)
+            self._connect_navigation(pinned)
             self._rows[key] = pinned
             self.bounds_changed.emit(key, v, v)
             self.value_changed.emit(key)
@@ -2300,6 +2533,7 @@ class ParamPanel(QScrollArea):
         )
         free_cell.value_changed.connect(self._on_value_changed)
         free_cell.edit_requested.connect(self._on_bounds_edit)
+        self._connect_navigation(free_cell)
         group.replace_widget(self._rows[key], free_cell)
         self._rows[key] = free_cell
 
