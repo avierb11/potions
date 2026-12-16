@@ -52,11 +52,12 @@ the *Use these parameters* button asks it to restore that run's
 parameters to the panel without a re-run.
 """
 
+import re
 from typing import Final, NamedTuple, Sequence
 
 import pandas as pd
 from PySide6.QtCore import QDate, QDateTime, QEvent, QMargins, QObject, Qt, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QValidator
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -169,6 +170,79 @@ class GridSlot(NamedTuple):
     styled: bool
 
 
+# Any partial float while typing ("7.", "1e", "-3."): accepted as
+# Intermediate so the user may delete and retype any part of the
+# value; a complete float() is Acceptable; anything else is Invalid.
+_PARTIAL_FLOAT: Final[re.Pattern[str]] = re.compile(
+    r"[+-]?(\d*\.?\d*([eE][+-]?\d*)?|\d*\.\d+)"
+)
+
+
+class LenientSpin(QDoubleSpinBox):
+    """
+    A spin box that accepts any parseable float while typing.
+
+    The base `QDoubleSpinBox` validator rejects partial input and
+    clamps out-of-range text while typing, so the value cannot be
+    deleted and retyped.  This subclass overrides the two virtuals
+    the commit path runs through:
+
+    - `validate()` accepts any text `float()` parses (empty and
+      partial input is Intermediate) and rejects garbage
+      keystroke-wise.
+    - `valueFromText()` returns the parsed float unclamped, so
+      `interpret()`'s `setValue` -> `bound()` clamps to the correct
+      side of the range on commit.
+
+    Construct it with `setKeyboardTracking(False)` so `valueChanged`
+    fires on commit (Enter / focus-out), not per keystroke.
+    """
+
+    def validate(self, input: str, pos: int) -> tuple[QValidator.State, str, int]:
+        """
+        Validate typed text against the spin box's lenient rules.
+
+        Args:
+            input: The proposed text (the Qt virtual's name for it).
+            pos: The cursor position the text is validated for.
+
+        Returns:
+            The validator state for the text: Acceptable for any
+            `float()`-parseable text, Intermediate for empty or
+            partial input, Invalid for anything else.
+        """
+        text = input.strip()
+        if not text:
+            return (QValidator.State.Intermediate, input, pos)
+        try:
+            float(text)
+            return (QValidator.State.Acceptable, input, pos)
+        except ValueError:
+            if _PARTIAL_FLOAT.fullmatch(text):
+                return (QValidator.State.Intermediate, input, pos)
+            return (QValidator.State.Invalid, input, pos)
+
+    def valueFromText(self, text: str) -> float:
+        """
+        Convert text to the float it spells, unclamped.
+
+        The commit path (`interpret()`'s `setValue`) clamps the value
+        into the spin box's range, so returning the parsed float as-is
+        lets out-of-range text clamp to the correct side on commit.
+
+        Args:
+            text: The typed text.
+
+        Returns:
+            The parsed float, or the base class's fallback for text
+            `float()` cannot parse.
+        """
+        try:
+            return float(text.strip())
+        except ValueError:
+            return super().valueFromText(text)
+
+
 # =================== #
 
 
@@ -244,7 +318,7 @@ class FreeCell(QWidget):
 
         # Frameless: the cell's border, drawn by the group, is the
         # cell's only frame, so the grid lines stay continuous.
-        self._spin: QDoubleSpinBox = QDoubleSpinBox()
+        self._spin: LenientSpin = LenientSpin()
         self._spin.setToolTip(label)
         self._spin.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._spin.setStyleSheet(
@@ -252,6 +326,9 @@ class FreeCell(QWidget):
             "QLineEdit { background: transparent; }"
         )
         self._spin.valueChanged.connect(self._on_value_edited)
+        # Commit on Enter / focus-out, not per keystroke: typed text
+        # survives until the value is committed (and clamped).
+        self._spin.setKeyboardTracking(False)
         layout.addWidget(self._spin)
 
         self._line_edit: QLineEdit | None = self._spin.lineEdit()

@@ -81,6 +81,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLayoutItem,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -229,6 +230,52 @@ def key_release(widget: QWidget, key: Qt.Key) -> None:
         widget, QKeyEvent(QEvent.Type.KeyRelease, key, Qt.KeyboardModifier.NoModifier)
     )
     pump(5)
+
+
+def press_return(widget: QWidget) -> None:
+    """
+    Deliver a Return press/release pair to `widget`.
+
+    A spin box interprets (commits) its line edit's text on Return,
+    so this is how a test commits a typed value.
+    """
+    for event_type in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QApplication.sendEvent(
+            widget,
+            QKeyEvent(
+                event_type,
+                Qt.Key.Key_Return,
+                Qt.KeyboardModifier.NoModifier,
+                "\r",
+            ),
+        )
+    pump(5)
+
+
+def type_text(line: QLineEdit, text: str) -> None:
+    """
+    Replace a line edit's content with `text`, keystroke by keystroke.
+
+    The current content is selected first, so the typed text replaces
+    it; a rejected keystroke (an invalid character) leaves the content
+    untouched.  Each character is delivered as a press/release pair
+    carrying its key code and text, exactly as a keyboard would.
+
+    Args:
+        line: The line edit to type into.
+        text: The characters to type.
+    """
+    line.selectAll()
+    for ch in text:
+        key: int = getattr(Qt.Key, f"Key_{ch}", None) or ord(ch)
+        for event_type in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            QApplication.sendEvent(
+                line,
+                QKeyEvent(
+                    event_type, key, Qt.KeyboardModifier.NoModifier, ch
+                ),
+            )
+        pump(2)
 
 
 def fake_results_factory(
@@ -5235,6 +5282,129 @@ class TestParamPanel:
             # editors unchanged.
             assert panel.selection().window_start == "2019-01-01"
             assert panel.selection().window_end == "2020-12-31"
+        finally:
+            panel.deleteLater()
+            pump()
+
+
+# ------------------------------------------------------------------ #
+# Lenient editing of a free cell's value box
+# ------------------------------------------------------------------ #
+
+
+class TestFreeCellEditing:
+    """
+    The lenient value box of a free cell: out-of-range text survives
+    typing and clamps on commit, the value can be deleted and retyped,
+    and garbage is rejected keystroke-wise.
+    """
+
+    @staticmethod
+    def _make_panel(
+        input_data: gui_data.GuiInputData,
+    ) -> gui_param_panel.ParamPanel:
+        return gui_param_panel.ParamPanel(
+            input_data, gui_data.default_plot_selection()
+        )
+
+    @staticmethod
+    def _proportion_cell(
+        panel: gui_param_panel.ParamPanel,
+    ) -> gui_param_panel.FreeCell:
+        row = panel._rows["proportion.1"]
+        assert isinstance(row, gui_param_panel.FreeCell)
+        return row
+
+    def test_out_of_range_text_survives_until_commit(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Out-of-range text survives typing; Return clamps to the max."""
+        panel = self._make_panel(input_data)
+        try:
+            cell = self._proportion_cell(panel)
+            line = cell._spin.lineEdit()
+            assert line is not None
+            values: list[str] = []
+            panel.value_changed.connect(values.append)
+            before: float = cell.value()
+
+            type_text(line, "999")
+            assert line.text() == "999"
+            assert values == []
+            assert cell.value() == pytest.approx(before)
+
+            press_return(line)
+            assert cell.value() == pytest.approx(0.95)
+            assert values == ["proportion.1"]
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_delete_all_and_retype(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """The value can be fully deleted, committed empty, and retyped."""
+        panel = self._make_panel(input_data)
+        try:
+            cell = self._proportion_cell(panel)
+            line = cell._spin.lineEdit()
+            assert line is not None
+            values: list[str] = []
+            panel.value_changed.connect(values.append)
+            before: float = cell.value()
+
+            line.selectAll()
+            key_press(line, Qt.Key.Key_Backspace)
+            assert line.text() == ""
+
+            # An empty text commits to the last value, without a signal.
+            press_return(line)
+            assert cell.value() == pytest.approx(before)
+            assert values == []
+
+            type_text(line, "0.5")
+            press_return(line)
+            assert cell.value() == pytest.approx(0.5)
+            assert values == ["proportion.1"]
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_garbage_is_rejected(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Letters are rejected keystroke-wise; the text is untouched."""
+        panel = self._make_panel(input_data)
+        try:
+            cell = self._proportion_cell(panel)
+            line = cell._spin.lineEdit()
+            assert line is not None
+            text_before: str = line.text()
+
+            type_text(line, "ab")
+            assert line.text() == text_before
+        finally:
+            panel.deleteLater()
+            pump()
+
+    def test_negative_clamps_to_min(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A negative value survives typing and clamps to the min on Return."""
+        panel = self._make_panel(input_data)
+        try:
+            cell = self._proportion_cell(panel)
+            line = cell._spin.lineEdit()
+            assert line is not None
+            values: list[str] = []
+            panel.value_changed.connect(values.append)
+
+            type_text(line, "-3")
+            assert line.text() == "-3"
+
+            press_return(line)
+            assert cell.value() == pytest.approx(0.25)
+            assert values == ["proportion.1"]
         finally:
             panel.deleteLater()
             pump()
