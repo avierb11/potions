@@ -250,6 +250,7 @@ from potions.gui.plots import (
     make_river_concentrations_figure,
     make_river_loads_figure,
     make_storage_figure,
+    make_total_aqueous_storage_figure,
     make_zone_concentrations_figure,
 )
 from potions.gui.proc_pool import ModelRunSession
@@ -6170,11 +6171,11 @@ class MainWindow(QMainWindow):
         carry no reactive-transport simulation, so the three
         hydrology figures (hydrology, storage, partitioning) are
         shown and the objective table carries only the streamflow
-        column; a full run adds the six reactive-transport
+        column; a full run adds the seven reactive-transport
         figures (river concentrations, river loads, concentration
-        vs. discharge, zone concentrations, the selected
-        mineral's reaction rates, and the network's balanced
-        reaction equations).  A previous run selected in the
+        vs. discharge, zone concentrations, total aqueous storage,
+        the selected mineral's reaction rates, and the network's
+        balanced reaction equations).  A previous run selected in the
         panel's *History* group (with its overlay checkbox on) is
         drawn faintly on every figure, behind the current run's
         series.  When a gradient job has finished, its difference
@@ -6291,6 +6292,20 @@ class MainWindow(QMainWindow):
                 zone_labels=spec.zone_labels,
                 zone_colors=spec.zone_colors,
             )
+            total_aqueous_storage: Figure = (
+                make_total_aqueous_storage_figure(
+                    rt_sim,
+                    hydro_sim,
+                    list(self._network.primary_names)
+                    + list(self._network.secondary_names),
+                    selection.zones,
+                    window,
+                    overlay_rt_sim=overlay_rt,
+                    overlay_hydro_sim=overlay_hydro,
+                    zone_labels=spec.zone_labels,
+                    zone_colors=spec.zone_colors,
+                )
+            )
             rate: Figure = make_rate_figure(
                 rt_sim,
                 selection.mineral,
@@ -6309,6 +6324,7 @@ class MainWindow(QMainWindow):
                 ("River loads", river_loads),
                 ("Concentration vs. discharge", conc_discharge),
                 ("Zone concentrations", zone_concentrations),
+                ("Total aqueous storage", total_aqueous_storage),
                 (f"Reaction rates ({selection.mineral})", rate),
                 ("Reactions", reactions),
             )

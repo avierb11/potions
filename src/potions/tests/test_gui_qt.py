@@ -744,7 +744,7 @@ class TestMainWindowStartup:
             # than its children.
             assert win._progress_strip.isHidden()
             panel: gui_figure_panel.FigurePanel = win._figure_panel
-            assert panel.page_count() == 9
+            assert panel.page_count() == 10
             assert panel.current_page() == 0
             assert panel._titles == [
                 "Hydrology",
@@ -754,6 +754,7 @@ class TestMainWindowStartup:
                 "River loads",
                 "Concentration vs. discharge",
                 "Zone concentrations",
+                "Total aqueous storage",
                 "Reaction rates (SOC(s))",
                 "Reactions",
             ]
@@ -774,7 +775,7 @@ class TestMainWindowStartup:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The first run's nine figures open as tabbed dock panels."""
+        """The first run's ten figures open as tabbed dock panels."""
         calls: list[np.ndarray] = []
         win = make_window(
             input_data,
@@ -790,7 +791,7 @@ class TestMainWindowStartup:
             win.show()
             pump()
             panel: gui_figure_panel.FigurePanel = win._figure_panel
-            assert panel.page_count() == 9
+            assert panel.page_count() == 10
             titles: list[str] = [
                 "Hydrology",
                 "Storage",
@@ -799,6 +800,7 @@ class TestMainWindowStartup:
                 "River loads",
                 "Concentration vs. discharge",
                 "Zone concentrations",
+                "Total aqueous storage",
                 "Reaction rates (SOC(s))",
                 "Reactions",
             ]
@@ -1255,10 +1257,10 @@ class TestMainWindowStartup:
                 QRect(10, 20, 1100, 800),
                 available,
             )
-            # The nine figure pages are present (their dock layout is
+            # The ten figure pages are present (their dock layout is
             # restored in Task 4; the splitter's proportional-sizes
             # assertion retired with the splitter).
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
         finally:
             close_window(win)
 
@@ -1897,7 +1899,7 @@ class TestViewMenu:
             assert win._view_menu.title() == "&View"
             toggles: list[QAction] = figure_toggle_actions(win)
             assert [action.text() for action in toggles] == panel._titles
-            assert len(toggles) == panel.page_count() == 9
+            assert len(toggles) == panel.page_count() == 10
             assert all(
                 action.isCheckable() and action.isChecked()
                 for action in toggles
@@ -2015,7 +2017,7 @@ class TestViewMenu:
         rebuilt from the saved results — are what actually survives
         the round trip.  So a run saved with the figure strip closed
         must not reopen invisible: the restore re-syncs the docks
-        with the toggles and the nine-tab strip comes back.
+        with the toggles and the ten-tab strip comes back.
         """
         calls: list[np.ndarray] = []
         win = make_window(
@@ -2058,7 +2060,7 @@ class TestViewMenu:
             # The restore used the saved run: no model run followed.
             assert len(calls) == 1
             panel: gui_figure_panel.FigurePanel = win2._figure_panel
-            assert panel.page_count() == 9
+            assert panel.page_count() == 10
             win2.show()
             pump()
             docks: list[gui_figure_panel.FigureDock] = panel.docks()
@@ -2066,7 +2068,7 @@ class TestViewMenu:
                 action.isChecked() for action in figure_toggle_actions(win2)
             )
             # The strip is open: the raised dock is laid out inside
-            # the window with all nine tabs, and the central widget
+            # the window with all ten tabs, and the central widget
             # starts below the figure area (the defect parks every
             # dock off-window and lets the central widget fill it).
             assert docks[0].isVisible()
@@ -2108,7 +2110,7 @@ class TestViewMenu:
             win.show()
             pump()
             panel: gui_figure_panel.FigurePanel = win._figure_panel
-            assert len(figure_toggle_actions(win)) == 9
+            assert len(figure_toggle_actions(win)) == 10
             win._mode_action.setChecked(True)
             wait_until(
                 lambda: win._run_generation == 2 and win._worker is None
@@ -2537,7 +2539,7 @@ class TestMainWindowRuns:
             assert len(saves) == 1
             assert saves[0]["results_dir"] is None
             assert win._status_label.text() == (
-                f"Saved run to {run_dir}; 9 figure page(s) saved to "
+                f"Saved run to {run_dir}; 10 figure page(s) saved to "
                 f"{run_dir / 'figures'}."
             )
             # The figures are saved as plotted, named after their
@@ -2555,6 +2557,7 @@ class TestMainWindowRuns:
                 "River_concentrations.png",
                 "River_loads.png",
                 "Storage.png",
+                "Total_aqueous_storage.png",
                 "Zone_concentrations.png",
             ]
 
@@ -2767,12 +2770,12 @@ class TestMainWindowRuns:
             assert panel.current_page() == 2
             assert docks[2].windowTitle() == "Partitioning"
             # Wrap-around in both directions.
-            for _ in range(7):
+            for _ in range(8):
                 actions["Next figure"].triggered.emit()
             assert panel.current_page() == 0
             actions["Previous figure"].triggered.emit()
-            assert panel.current_page() == 8
-            assert docks[8].windowTitle() == "Reactions"
+            assert panel.current_page() == 9
+            assert docks[9].windowTitle() == "Reactions"
         finally:
             close_window(win)
 
@@ -2810,7 +2813,7 @@ class TestMainWindowRuns:
             panel: gui_param_panel.ParamPanel = win._param_panel
             assert not panel._groups["reactive"].isHidden()
             assert not panel._groups["initial"].isHidden()
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
             assert win._objective_model.columnCount() == 4
 
             # Switching to hydrology-only re-runs in that mode and
@@ -2915,7 +2918,7 @@ class TestMainWindowRuns:
             assert full_calls[1][index] == pytest.approx(0.775)
             assert not panel._groups["reactive"].isHidden()
             assert not panel._groups["initial"].isHidden()
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
             assert win._objective_model.columnCount() == 4
             assert win._save_action.isEnabled()
             assert not win._run_action.isEnabled()
@@ -2971,7 +2974,7 @@ class TestMainWindowRuns:
                 "DIC",
                 "Ca++",
             ]
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
 
             # Switching to hydrology re-runs in that mode and narrows
             # the objective table to the streamflow column.
@@ -3422,7 +3425,7 @@ class TestHistory:
             assert results.rt is not None
             assert not win._param_panel._groups["reactive"].isHidden()
             assert not win._param_panel._groups["initial"].isHidden()
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
             assert win._objective_model.columnCount() == 4
             assert len(full_calls) == 1
             assert len(hydro_calls) == 1
@@ -5668,7 +5671,7 @@ class TestGradients:
                 for j in range(2, len(free)):
                     assert loaded.iloc[i, j] == pytest.approx(0.0)
 
-            assert win._figure_panel.page_count() == 10
+            assert win._figure_panel.page_count() == 11
             assert win._figure_panel._titles[-1] == "Gradients (full)"
             assert win._save_action.isEnabled()
             assert not win._run_action.isEnabled()
@@ -5863,7 +5866,7 @@ class TestGradients:
                 f" 1 of {total} points failed; their values are shown "
                 f"as missing."
             )
-            assert win._figure_panel.page_count() == 10
+            assert win._figure_panel.page_count() == 11
             assert win._figure_panel._titles[-1] == "Gradients (full)"
             assert win._save_action.isEnabled()
             assert not win._run_action.isEnabled()
@@ -5944,7 +5947,7 @@ class TestGradients:
                 == "Gradients failed: ValueError: point failed"
             )
             assert win._gradient_state is None
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
             # The base never arrived, so the results stay stale:
             # the save button stays down and the run button stays
             # up.
@@ -6766,7 +6769,7 @@ class TestLineSearch:
             assert len(csvs) == 1
             assert win._line_search_state.csv_path is not None
             assert tmp_path / win._line_search_state.csv_path == csvs[0]
-            assert win._figure_panel.page_count() == 10
+            assert win._figure_panel.page_count() == 11
             assert win._figure_panel._titles[-1] == "Line search (full)"
 
             assert re.fullmatch(
@@ -6942,7 +6945,7 @@ class TestLineSearch:
             assert len(csvs) == 1
             assert state.csv_path is not None
             assert tmp_path / state.csv_path == csvs[0]
-            assert win._figure_panel.page_count() == 10
+            assert win._figure_panel.page_count() == 11
             assert win._figure_panel._titles[-1] == "Line search (full)"
         finally:
             gate.touch()
@@ -7107,7 +7110,7 @@ class TestLineSearch:
             state: gui_window.LineSearchSnapshot = win._line_search_state
             assert state.profile is profile
             assert state.csv_path == csv_path
-            assert win._figure_panel.page_count() == 10
+            assert win._figure_panel.page_count() == 11
             assert win._figure_panel._titles[-1] == "Line search (full)"
 
             assert win._line_search_action.isEnabled()
@@ -7209,7 +7212,7 @@ class TestLineSearch:
             state: gui_window.LineSearchSnapshot = win._line_search_state
             assert state.profile is profile
             assert state.csv_path == csv_path
-            assert win._figure_panel.page_count() == 10
+            assert win._figure_panel.page_count() == 11
             assert win._figure_panel._titles[-1] == "Line search (full)"
 
             assert win._line_search_action.isEnabled()
@@ -7256,7 +7259,7 @@ class TestLineSearch:
             win.show()
             pump()
             panel: gui_figure_panel.FigurePanel = win._figure_panel
-            assert panel.page_count() == 9
+            assert panel.page_count() == 10
 
             # The user is on a middle page: a click on its tab.
             page: int = 5
@@ -7299,7 +7302,7 @@ class TestLineSearch:
             pump()
 
             # The profile page was appended, the outcome was adopted...
-            assert panel.page_count() == 10
+            assert panel.page_count() == 11
             assert "parameters are in the panel" in win._status_label.text()
             # ...and the raised page is the profile page: the user's
             # page survives the rebuild at its title, but the search
@@ -7341,7 +7344,7 @@ class TestLineSearch:
             win.show()
             pump()
             panel: gui_figure_panel.FigurePanel = win._figure_panel
-            assert panel.page_count() == 9
+            assert panel.page_count() == 10
 
             # The user is on a middle page: a click on its tab.
             page: int = 5
@@ -7380,7 +7383,7 @@ class TestLineSearch:
             pump()
 
             # The profile page was appended, nothing was adopted...
-            assert panel.page_count() == 10
+            assert panel.page_count() == 11
             assert "no improvement found" in win._status_label.text()
             # ...and the user's page survived the rebuild, raised.
             assert panel._titles[page] == title
@@ -7639,7 +7642,7 @@ class TestLineSearch:
             )
 
             # Both jobs' pages ride along, in order.
-            assert win._figure_panel.page_count() == 11
+            assert win._figure_panel.page_count() == 12
             assert win._figure_panel._titles[-2:] == [
                 "Gradients (full)",
                 "Line search (full)",
@@ -7736,7 +7739,7 @@ class TestLineSearch:
                 profile["Streamflow: KGE"] + profile["Streamflow: NSE"],
             )
 
-            assert win._figure_panel.page_count() == 10
+            assert win._figure_panel.page_count() == 11
             assert win._figure_panel._titles[-1] == "Line search (full)"
             figure: Figure = win._figure_panel._canvases[-1].figure
             lines = line_artists(figure.axes[0])
@@ -8125,7 +8128,7 @@ class TestLineSearch:
             pump()
             assert win._results_are_up_to_date()
             assert win._line_search_state is None
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
             assert re.fullmatch(
                 r"Run 1 finished in \d+\.\d s\.", win._status_label.text()
             ) is not None
@@ -9518,7 +9521,7 @@ class TestModelSelection:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """
-        A full three-layer run after a switch plots all nine pages.
+        A full three-layer run after a switch plots all ten pages.
 
         The zone-concentration figure must skip the derived river
         species (DIC carries no per-zone column) instead of raising.
@@ -9544,7 +9547,7 @@ class TestModelSelection:
             )
             pump(50)
 
-            assert win._figure_panel.page_count() == 9
+            assert win._figure_panel.page_count() == 10
             assert win._figure_panel._titles[6] == "Zone concentrations"
         finally:
             close_window(win)
