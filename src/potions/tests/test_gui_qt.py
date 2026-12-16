@@ -3185,6 +3185,147 @@ class TestMaximizeChord:
 
 
 # ------------------------------------------------------------------ #
+# MainWindow: the Left/Right figure-flip veto over param cells
+# ------------------------------------------------------------------ #
+
+
+class TestCellFlipFilter:
+    """
+    The window's Left / Right figure-flip shortcuts yield to the
+    parameter panel's arrow-key cell navigation: the application-level
+    `CellFlipFilter` accepts the shortcuts' ShortcutOverride events
+    while a param cell (or a descendant of one) holds focus — so the
+    shortcut map never swallows the keys — but never the KeyPress
+    itself, which the cell's own handling consumes to navigate.  The
+    flip actions are dead code today (never added to a menu or
+    toolbar), so the filter is insurance for the day they are wired
+    up; these tests pin its decisions.
+    """
+
+    def test_vetoes_left_right_overriding_param_cell(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Left/Right overrides aimed at a focused cell are accepted."""
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            win.show()
+            pump()
+            assert isinstance(
+                win._cell_flip_filter, gui_window.CellFlipFilter
+            )
+            row = win._param_panel._rows["surface_hs.fc"]
+            assert isinstance(row, gui_param_panel.FreeCell)
+            spin: QDoubleSpinBox = row._spin
+            spin.setFocus()
+            pump()
+            assert qapp.focusWidget() is spin
+
+            for key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                event = QKeyEvent(
+                    QEvent.Type.ShortcutOverride,
+                    key,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(spin, event)
+                # Accepted: the window's shortcut map would not
+                # swallow the following KeyPress.
+                assert event.isAccepted()
+        finally:
+            win._debounce_timer.stop()
+            close_window(win)
+
+    def test_passes_keypress_through(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A Left KeyPress is never consumed: the cell navigates."""
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            win.show()
+            pump()
+            source = win._param_panel._rows["surface_hs.lp"]
+            assert isinstance(source, gui_param_panel.FreeCell)
+            target = win._param_panel._rows["surface_hs.fc"]
+            assert isinstance(target, gui_param_panel.FreeCell)
+            source._spin.setFocus()
+            pump()
+            assert qapp.focusWidget() is source._spin
+
+            key_press(source._spin, Qt.Key.Key_Left)
+
+            # The filter passed the KeyPress on: the cell's own
+            # handling navigated to the cell on the left.
+            assert qapp.focusWidget() is target._spin
+        finally:
+            win._debounce_timer.stop()
+            close_window(win)
+
+    def test_ignores_other_windows(
+        self,
+        qapp: QApplication,
+        input_data: gui_data.GuiInputData,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Overrides in another window are left ignored."""
+        calls: list[np.ndarray] = []
+        win = make_window(
+            input_data,
+            tmp_path,
+            monkeypatch,
+            fake_results_factory(calls, input_data),
+        )
+        other = QWidget()
+        try:
+            wait_until(
+                lambda: win._worker is None and win._results is not None
+            )
+            win.show()
+            pump()
+
+            event = QKeyEvent(
+                QEvent.Type.ShortcutOverride,
+                Qt.Key.Key_Left,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(other, event)
+            # The filter only watches its own window's widgets, so
+            # the override stays ignored.
+            assert not event.isAccepted()
+        finally:
+            win._debounce_timer.stop()
+            close_window(win)
+            other.close()
+            other.deleteLater()
+            pump()
+
+
+# ------------------------------------------------------------------ #
 # MainWindow: auto-run toggle
 # ------------------------------------------------------------------ #
 

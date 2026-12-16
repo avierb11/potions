@@ -236,7 +236,7 @@ from potions.gui.network_specs import (
     NETWORK_SPECS,
     get_network_spec,
 )
-from potions.gui.param_panel import ParamPanel
+from potions.gui.param_panel import FreeCell, PinnedCell, ParamPanel
 from potions.gui.plots import (
     build_objective_table,
     build_load_objective_table,
@@ -2271,6 +2271,105 @@ class MaximizeChordFilter(QObject):
         return False
 
 
+def _is_param_cell(widget: QWidget) -> bool:
+    """
+    Check whether `widget` is a parameter cell or sits inside one.
+
+    The shortcut override for a window action is aimed at the focus
+    widget, which is the cell's spin box for a free cell and the cell
+    itself for a pinned cell; the walk up the parent chain covers
+    every descendant of the two cell widgets.
+
+    Args:
+        widget: The widget an event is aimed at.
+
+    Returns:
+        True when `widget` is a `FreeCell` or a `PinnedCell`, or has
+        one of them as an ancestor.
+    """
+    current: QWidget | None = widget
+    while current is not None:
+        if isinstance(current, (FreeCell, PinnedCell)):
+            return True
+        current = current.parentWidget()
+    return False
+
+
+class CellFlipFilter(QObject):
+    """
+    Veto the window's Left / Right figure-flip shortcuts while a
+    parameter cell holds focus, so the panel's arrow-key cell
+    navigation wins those keys.
+
+    Runs at the application level (like `MaximizeChordFilter`) and
+    consumes **only `ShortcutOverride`** events for Left / Right aimed
+    at a parameter cell (or a descendant of one), with an explicit
+    `event.accept()`: Qt starts override events ignored
+    (qgui_keyevent.cpp:1428), and both the synthetic and the real
+    shortcut delivery paths consult the accepted state
+    (qwindowsysteminterface.cpp:1179 / :426), so a registered
+    matching shortcut swallows the key unless the override is accepted
+    first.  `KeyPress` is never consumed: an application filter
+    returning True on KeyPress blocks receiver delivery entirely
+    (qapplication.cpp:3232), and the cells' own receiver-level
+    filters handle the navigation.
+
+    The flip actions the filter guards are dead code today — local
+    `QAction`s never added to a menu or toolbar, which
+    `correctActionContext` keeps out of the shortcut map — so this is
+    insurance for the day they are wired up.
+    """
+
+    _FLIP_KEYS: Final[frozenset[Qt.Key]] = frozenset(
+        {Qt.Key.Key_Left, Qt.Key.Key_Right}
+    )
+
+    def __init__(self, window: QMainWindow) -> None:
+        """
+        Args:
+            window: The window whose figure-flip shortcuts the filter
+                guards.  The filter is parented to it, so Qt removes
+                it from the application when the window is destroyed.
+        """
+        super().__init__(window)
+        self._window: QMainWindow = window
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """
+        Accept Left / Right overrides aimed at a parameter cell.
+
+        Args:
+            watched: The object receiving the event — every object in
+                the application, so the guards run before anything is
+                touched: the event type first, then only events aimed
+                at a widget belonging to this filter's own window (a
+                non-widget receiver like the shared style has no
+                window to compare), then only the flip keys aimed at
+                a parameter cell.
+            event: The event being delivered.
+
+        Returns:
+            True when the override was accepted (vetoing the window's
+            figure-flip shortcuts); False otherwise — in particular a
+            KeyPress is never consumed, so the cell's own handling
+            still receives it and navigates.
+        """
+        if event.type() != QEvent.Type.ShortcutOverride:
+            return False
+        if not isinstance(watched, QWidget):
+            return False
+        if watched.window() is not self._window:
+            return False
+        assert isinstance(event, QKeyEvent)
+        key: int = event.key()
+        if key not in self._FLIP_KEYS:
+            return False
+        if not _is_param_cell(watched):
+            return False
+        event.accept()
+        return True
+
+
 # ==== Main window ==== #
 class MainWindow(QMainWindow):
     """
@@ -2470,6 +2569,16 @@ class MainWindow(QMainWindow):
         application: QCoreApplication | None = QApplication.instance()
         if application is not None:
             application.installEventFilter(self._chord_filter)
+        # The Left/Right figure-flip shortcuts must yield to the
+        # parameter panel's arrow-key cell navigation while a cell
+        # holds focus (see `CellFlipFilter`): an application-level
+        # filter vetoes the shortcuts' override events — the flip
+        # actions are dead code today, so this is insurance for the
+        # day they are wired up.  Qt removes it when the window is
+        # destroyed (it is parented to the window).
+        self._cell_flip_filter: CellFlipFilter = CellFlipFilter(self)
+        if application is not None:
+            application.installEventFilter(self._cell_flip_filter)
         self._restore_or_start()
         # The restored mode (or the default) is final by now, so the
         # window can take it as its background tint.
