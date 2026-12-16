@@ -909,6 +909,20 @@ class ReactiveTransportModel(HydrologicalModel):
 
         rt_forcings: NDArray = np.empty((num_zones, num_steps), dtype=object)
 
+        # Surface zones (e.g. the snowpack) are well-mixed buckets: incoming
+        # precipitation must drive their chemistry.  The default q_in excludes
+        # forcing flux (it belongs to external pass-through), so overwrite it
+        # with the full forcing flux here.  This must happen before the
+        # RtForcing objects are built: RtForcing is from_py_object and owns a
+        # clone of each HydroStep, so later mutation would not propagate.
+        # HydroStep objects are freshly built per call by get_hydro_steps, so
+        # in-place mutation is safe.
+        for zone_index in range(len(self.surface_zone_ids)):
+            for step in range(num_steps):
+                hydro_steps[zone_index, step].q_in = hydro_steps[
+                    zone_index, step
+                ].forc_flux
+
         for i in range(num_zones):
             for j in range(num_steps):
                 d_ij = RtForcing(

@@ -370,6 +370,16 @@ def test_mypy_rejects_an_unweighted_coupling_matrix(tmp_path: Path) -> None:
 SEASONAL_ZONES: tuple[str, ...] = ("snow", "surface", "shallow", "deep")
 COLD_DAYS: int = 120
 
+# The mass-budget test runs a concentrated tracer on purpose.  The Newton
+# kinetic solve stops when the *absolute* residual is at or below MULTI_TOL
+# (1e-6 mol/L/day), returning the starting state unstepped.  For an aging
+# pack the per-step transport driving force is C0 / (j+1)^2, so a tracer at
+# TRACER_CONC (1e-3) drops below the floor at step 31 and the pack's
+# concentration freezes there — a solver-tolerance artifact worth ~3% of the
+# precipitation input.  At BUDGET_CONC the freeze would need j+1 >= 316,
+# beyond this regime, so the budget measures pure Euler truncation instead.
+BUDGET_CONC: float = 1e-1
+
 
 def seasonal_model() -> HbvModel:
     """Single-column snow/surface/shallow/deep model with non-reactive zones."""
@@ -389,20 +399,20 @@ def seasonal_forcing(steps: int) -> ForcingData:
     )
 
 
-def seasonal_run() -> ModelResults:
+def seasonal_run(precip_conc: float = TRACER_CONC) -> ModelResults:
     """Chemistry-free seed everywhere; accumulation precipitation carries tracer."""
     model = seasonal_model()
     steps: int = 2 * COLD_DAYS
     init_conc = {
         name: ChemicalState(primary={TRACER: 0.0}) for name in SEASONAL_ZONES
     }
-    precip_conc = np.full(
+    precip = np.full(
         (len(model.surface_zone_ids), steps, get_chloride_network().num_species),
-        TRACER_CONC,
+        precip_conc,
         dtype=np.float64,
     )
     return model.run_both_models(
-        seasonal_forcing(steps), precip_conc, init_conc, save_results=False
+        seasonal_forcing(steps), precip, init_conc, save_results=False
     )
 
 
@@ -439,18 +449,23 @@ def test_snowpack_mass_budget_closes() -> None:
 
     Per unit area: M [mol/m²] = c [mol/L] × storage [mm] (1 mm over 1 m² = 1 L).
     The continuous balance is dM/dt = q_forc·c_in − (q_vap + q_lat + q_vert)·c;
-    discretely, the solver is a fixed-volume CSTR per day, so the balance holds
-    only to first-order truncation.  Measured residual: ~0.4% of the cumulative
-    precipitation input under precipitation-driven transport, versus 100% under
-    the frozen-seed behavior (all precip chemistry unaccounted).  The 2%
-    tolerance discriminates the two with margin on both sides.
+    discretely the solver is an implicit-Euler CSTR per day, so the balance
+    holds only to first-order truncation: 0.5/(N+1) of the cumulative
+    precipitation input for N accumulation steps (0.41% at N = 120), versus
+    100% under the frozen-seed behavior (all precip chemistry unaccounted).
+    The 2% tolerance discriminates the two with ≥2x margins on both sides.
+
+    The run uses BUDGET_CONC (see its comment) so the Newton solve's absolute
+    residual floor (MULTI_TOL = 1e-6) never freezes the slow accumulation
+    dynamics; at TRACER_CONC the floor would add a ~3% solver artifact on top
+    of the truncation.
 
     Storage rows are end-of-step, so the baseline mass[0] already includes step
     0: the flux sums start at step 1.  The pack is fully melted at the end
     (q_vap = q_lat = 0, final storage 0), and its concentration is frozen
     during melt, so the export pairing is convention-free.
     """
-    results = seasonal_run()
+    results = seasonal_run(BUDGET_CONC)
     hyd = results.hydro.simulation
     conc = results.rt.simulation[f"{TRACER}_snow"].to_numpy()
     mass = conc * hyd["s_snow"].to_numpy()
@@ -460,7 +475,7 @@ def test_snowpack_mass_budget_closes() -> None:
         + hyd["q_lat_snow"].to_numpy()[1:]
         + hyd["q_vert_snow"].to_numpy()[1:]
     )
-    inputs: float = float(np.sum(q_forc * TRACER_CONC))
+    inputs: float = float(np.sum(q_forc * BUDGET_CONC))
     exported: float = float(np.sum(q_out * conc[1:]))
     residual: float = inputs - exported - (mass[-1] - mass[0])
     assert abs(residual) <= 0.02 * inputs, (
