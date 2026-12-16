@@ -21,8 +21,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ..common_models import LateralThreeLayerModel
+from ..common_models import HbvModel, LateralThreeLayerModel
 from ..common_types import ChemicalState, ForcingData
+from ..model_results import ModelResults
 from ..core import (
     MineralParameters,
     ReactionNetwork,
@@ -352,3 +353,117 @@ def test_mypy_rejects_an_unweighted_coupling_matrix(tmp_path: Path) -> None:
     assert len(errors) == 2, errors
     assert all("MassCouplingMatrix" in ln for ln in errors), errors
     assert all(ln.endswith("[arg-type]") for ln in errors), errors
+
+
+# ---------------------------------------------------------------------------
+# Snowpack precipitation transport: the top layer is a well-mixed bucket whose
+# solute mass must be exactly accounted.  Accumulation (T < tt) admits
+# precipitation carrying `precip_conc`; melt (T > tt) exports the pack's
+# current inventory via `q_vert`.  Zones run non-reactive, so transport is the
+# only process moving solute.
+#
+# Melt-season precipitation is zero on purpose: melt-season rain would bypass
+# the pack (`q_ext * c_in` pass-through) and deliver precip chemistry straight
+# to the surface zone, masking whether the *melt* carries the pack's inventory.
+# ---------------------------------------------------------------------------
+
+SEASONAL_ZONES: tuple[str, ...] = ("snow", "surface", "shallow", "deep")
+COLD_DAYS: int = 120
+
+
+def seasonal_model() -> HbvModel:
+    """Single-column snow/surface/shallow/deep model with non-reactive zones."""
+    network = get_chloride_network()
+    return HbvModel(network=network, rt_zones=tracer_zones(network, SEASONAL_ZONES))
+
+
+def seasonal_forcing(steps: int) -> ForcingData:
+    """Cold first half (accumulation), warm second half (melt), no precip in melt."""
+    dates = pd.date_range("2020-01-01", periods=steps, freq="D")
+    temp = np.where(np.arange(steps) < COLD_DAYS, -5.0, 5.0)
+    precip = np.where(np.arange(steps) < COLD_DAYS, 1.0, 0.0)
+    return ForcingData(
+        precip=pd.Series(precip, index=dates),
+        temp=pd.Series(temp, index=dates),
+        pet=pd.Series(np.zeros(steps), index=dates),
+    )
+
+
+def seasonal_run() -> ModelResults:
+    """Chemistry-free seed everywhere; accumulation precipitation carries tracer."""
+    model = seasonal_model()
+    steps: int = 2 * COLD_DAYS
+    init_conc = {
+        name: ChemicalState(primary={TRACER: 0.0}) for name in SEASONAL_ZONES
+    }
+    precip_conc = np.full(
+        (len(model.surface_zone_ids), steps, get_chloride_network().num_species),
+        TRACER_CONC,
+        dtype=np.float64,
+    )
+    return model.run_both_models(
+        seasonal_forcing(steps), precip_conc, init_conc, save_results=False
+    )
+
+
+def test_snowpack_tracks_precipitation_chemistry() -> None:
+    """During accumulation the pack relaxes from its seed toward precip_conc."""
+    results = seasonal_run()
+    conc = results.rt.simulation[f"{TRACER}_snow"].to_numpy()
+    cold = conc[:COLD_DAYS]
+    # Monotone relaxation toward the precipitation composition ...
+    assert np.all(np.diff(cold) >= -1e-15)
+    # ... that actually happens: the frozen-seed behavior leaves the pack at
+    # its chemistry-free seed for the whole cold period.
+    assert cold[-1] > 0.5 * TRACER_CONC
+    # During melt the pack receives no water (q_in = 0), so its concentration
+    # is frozen while its volume (and mass) drains.
+    assert np.allclose(conc[COLD_DAYS:], conc[COLD_DAYS - 1], rtol=1e-9)
+
+
+def test_meltwater_carries_accumulated_inventory() -> None:
+    """Melt season exports the pack's live inventory, not the frozen seed."""
+    results = seasonal_run()
+    surface = results.rt.simulation[f"{TRACER}_surface"].to_numpy()
+    snow = results.rt.simulation[f"{TRACER}_snow"].to_numpy()
+    # No melt-season precipitation, so pack melt is the surface zone's only
+    # solute source: it stays chemistry-free until the pack melts through.
+    assert surface[COLD_DAYS - 1] == 0.0
+    assert surface[COLD_DAYS:].max() > 0.0
+    # Meltwater is pack water: dilution downstream can only reduce it.
+    assert surface[COLD_DAYS:].max() <= snow[COLD_DAYS - 1] + 1e-12
+
+
+def test_snowpack_mass_budget_closes() -> None:
+    """Pack mass change = precipitation chemistry in - solute carried out.
+
+    Per unit area: M [mol/m²] = c [mol/L] × storage [mm] (1 mm over 1 m² = 1 L).
+    The continuous balance is dM/dt = q_forc·c_in − (q_vap + q_lat + q_vert)·c;
+    discretely, the solver is a fixed-volume CSTR per day, so the balance holds
+    only to first-order truncation.  Measured residual: ~0.4% of the cumulative
+    precipitation input under precipitation-driven transport, versus 100% under
+    the frozen-seed behavior (all precip chemistry unaccounted).  The 2%
+    tolerance discriminates the two with margin on both sides.
+
+    Storage rows are end-of-step, so the baseline mass[0] already includes step
+    0: the flux sums start at step 1.  The pack is fully melted at the end
+    (q_vap = q_lat = 0, final storage 0), and its concentration is frozen
+    during melt, so the export pairing is convention-free.
+    """
+    results = seasonal_run()
+    hyd = results.hydro.simulation
+    conc = results.rt.simulation[f"{TRACER}_snow"].to_numpy()
+    mass = conc * hyd["s_snow"].to_numpy()
+    q_forc = hyd["q_forc_snow"].to_numpy()[1:]
+    q_out = (
+        hyd["q_vap_snow"].to_numpy()[1:]
+        + hyd["q_lat_snow"].to_numpy()[1:]
+        + hyd["q_vert_snow"].to_numpy()[1:]
+    )
+    inputs: float = float(np.sum(q_forc * TRACER_CONC))
+    exported: float = float(np.sum(q_out * conc[1:]))
+    residual: float = inputs - exported - (mass[-1] - mass[0])
+    assert abs(residual) <= 0.02 * inputs, (
+        f"snowpack mass budget does not close: residual {residual:.3e} mol/m² "
+        f"vs 2% of precipitation input {0.02 * inputs:.3e} mol/m²"
+    )
