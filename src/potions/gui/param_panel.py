@@ -57,7 +57,14 @@ from typing import Final, NamedTuple, Sequence
 
 import pandas as pd
 from PySide6.QtCore import QDate, QDateTime, QEvent, QMargins, QObject, Qt, Signal
-from PySide6.QtGui import QMouseEvent, QValidator
+from PySide6.QtGui import (
+    QColor,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QValidator,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -299,6 +306,13 @@ class FreeCell(QWidget):
         self._bounds: tuple[float, float] = bounds
         self._value: float = value
 
+        # The frame drawn while this cell (or its spin box) holds the
+        # keyboard focus: the group's accent colour, or None for an
+        # unthemed group, which draws no frame.
+        self._focus_accent: QColor | None = (
+            QColor(theme.accent) if theme is not None else None
+        )
+
         # The symbol to the left of the value, the value right-
         # aligned to the cell's right edge; the stretch between
         # them keeps the two pinned to opposite ends.
@@ -347,6 +361,24 @@ class FreeCell(QWidget):
     def value(self) -> float:
         """The parameter's current value, in the current range."""
         return self._value
+
+    def _has_focus(self) -> bool:
+        """True when this cell or its spin box holds the keyboard focus."""
+        return self.hasFocus() or self._spin.hasFocus()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """
+        Paint the cell (the group's stylesheet band and border come
+        first), then the accent frame on top while the cell holds the
+        focus.
+        """
+        super().paintEvent(event)
+        if self._focus_accent is not None and self._has_focus():
+            painter = QPainter(self)
+            painter.setPen(QPen(self._focus_accent, 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+            painter.end()
 
     def set_value(self, value: float) -> None:
         """
@@ -477,6 +509,12 @@ class PinnedCell(QWidget):
         super().__init__(parent)
         self._key: str = key
 
+        # The cell takes the keyboard focus itself (it has no spin
+        # box), and its focus frame is gray rather than a group
+        # accent: a pinned parameter has no range to edit.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._focus_accent: QColor = QColor("#9E9E9E")
+
         # The symbol to the left of the value, the value right-
         # aligned to the cell's right edge; the stretch between
         # them keeps the two pinned to opposite ends.
@@ -508,6 +546,24 @@ class PinnedCell(QWidget):
             "Pinned to a single value. Double-click to give this "
             "parameter a range."
         )
+
+    def _has_focus(self) -> bool:
+        """True when this cell holds the keyboard focus."""
+        return self.hasFocus()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """
+        Paint the cell (the group's stylesheet band and border come
+        first), then the gray frame on top while the cell holds the
+        focus.
+        """
+        super().paintEvent(event)
+        if self._has_focus():
+            painter = QPainter(self)
+            painter.setPen(QPen(self._focus_accent, 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+            painter.end()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """

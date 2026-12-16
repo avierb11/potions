@@ -63,6 +63,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
+    QColor,
     QCloseEvent,
     QFont,
     QKeyEvent,
@@ -5406,6 +5407,111 @@ class TestFreeCellEditing:
             assert cell.value() == pytest.approx(0.25)
             assert values == ["proportion.1"]
         finally:
+            panel.deleteLater()
+            pump()
+
+
+# ------------------------------------------------------------------ #
+# The focus frame of a parameter cell
+# ------------------------------------------------------------------ #
+
+
+class TestFreeCellFocusFrame:
+    """
+    The focused parameter cell draws a frame: free cells in their
+    group's accent colour, pinned cells in gray.  The frame state
+    (the `_has_focus()` predicate and the stored accent) follows the
+    keyboard focus.
+    """
+
+    @staticmethod
+    def _make_panel(
+        input_data: gui_data.GuiInputData,
+    ) -> gui_param_panel.ParamPanel:
+        return gui_param_panel.ParamPanel(
+            input_data, gui_data.default_plot_selection()
+        )
+
+    @staticmethod
+    def _free_cell(
+        panel: gui_param_panel.ParamPanel, key: str
+    ) -> gui_param_panel.FreeCell:
+        row = panel._rows[key]
+        assert isinstance(row, gui_param_panel.FreeCell)
+        return row
+
+    @staticmethod
+    def _pinned_cell(
+        panel: gui_param_panel.ParamPanel, key: str
+    ) -> gui_param_panel.PinnedCell:
+        row = panel._rows[key]
+        assert isinstance(row, gui_param_panel.PinnedCell)
+        return row
+
+    def test_focused_cell_uses_theme_accent(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """A focused free cell takes its group accent (hydro #598DB1)."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            cell = self._free_cell(panel, "proportion.1")
+            assert not cell._has_focus()
+
+            cell.setFocus()
+            pump()
+            assert cell._has_focus()
+            assert cell._focus_accent == QColor("#598DB1")
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_pinned_cell_is_focusable_and_gray(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """Pinned cells accept focus and are framed in gray (#9E9E9E)."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            pinned = self._pinned_cell(panel, "ground_hs.alpha")
+            assert (
+                pinned.focusPolicy() == Qt.FocusPolicy.StrongFocus
+            )
+
+            pinned.setFocus()
+            pump()
+            assert pinned.hasFocus()
+            assert pinned._focus_accent == QColor("#9E9E9E")
+        finally:
+            panel.close()
+            panel.deleteLater()
+            pump()
+
+    def test_focus_frame_state_follows_focus(
+        self, qapp: QApplication, input_data: gui_data.GuiInputData
+    ) -> None:
+        """The frame state is on while focused, off once focus moves."""
+        panel = self._make_panel(input_data)
+        try:
+            panel.show()
+            pump()
+            first = self._free_cell(panel, "proportion.1")
+            second = self._free_cell(panel, "ground_hs.k")
+
+            first.setFocus()
+            pump()
+            assert first._has_focus()
+            assert not second._has_focus()
+
+            second.setFocus()
+            pump()
+            assert not first._has_focus()
+            assert second._has_focus()
+        finally:
+            panel.close()
             panel.deleteLater()
             pump()
 
