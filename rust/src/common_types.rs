@@ -148,10 +148,6 @@ pub struct HydroStep {
     pub vap_flux: mm_water,
     #[pyo3(get, set)]
     pub q_in: mm_water,
-    #[pyo3(get, set)]
-    pub lat_flux_ext: mm_water,
-    #[pyo3(get, set)]
-    pub vert_flux_ext: mm_water,
 }
 
 #[pymethods]
@@ -164,8 +160,6 @@ impl HydroStep {
         vert_flux: f64,
         vap_flux: f64,
         q_in: f64,
-        lat_flux_ext: f64,
-        vert_flux_ext: f64,
     ) -> PyResult<Self> {
         Ok(Self {
             state,
@@ -174,15 +168,13 @@ impl HydroStep {
             vert_flux,
             vap_flux,
             q_in,
-            lat_flux_ext,
-            vert_flux_ext,
         })
     }
 
     pub fn __repr__(&self) -> String {
         format!(
-            "HydroStep(\n\tstate={:.2},\n\tforc_flux={:.2},\n\tlat_flux={:.2},\n\tvert_flux={:.2},\n\tvap_flux={:.2},\n\tq_in={:.2},\n\tlat_flux_ext={:.2},\n\tvert_flux_ext={:.2})",
-            self.state, self.forc_flux, self.lat_flux, self.vert_flux, self.vap_flux, self.q_in, self.lat_flux_ext, self.vert_flux_ext
+            "HydroStep(\n\tstate={:.2},\n\tforc_flux={:.2},\n\tlat_flux={:.2},\n\tvert_flux={:.2},\n\tvap_flux={:.2},\n\tq_in={:.2})",
+            self.state, self.forc_flux, self.lat_flux, self.vert_flux, self.vap_flux, self.q_in
         )
     }
 
@@ -193,11 +185,6 @@ impl HydroStep {
     // Total amount of water exiting the zone and carrying dissolved solutes
     pub fn q_internal(&self) -> f64 {
         self.lat_flux + self.vert_flux
-    }
-
-    // Total amount of water that does not interact with the zone
-    pub fn q_external(&self) -> f64 {
-        self.lat_flux_ext + self.vert_flux_ext - self.q_internal()
     }
 
     // Total rate of water exiting the zone
@@ -213,13 +200,11 @@ impl HydroStep {
             self.vert_flux - other.vert_flux,
             self.vap_flux - other.vap_flux,
             self.q_in - other.q_in,
-            self.lat_flux_ext - other.lat_flux_ext,
-            self.vert_flux_ext - other.vert_flux_ext,
         ];
         diffs.iter().map(|x| x.abs()).all(|x| x <= 1e-12)
     }
 
-    pub fn __getstate__(&self) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+    pub fn __getstate__(&self) -> (f64, f64, f64, f64, f64, f64) {
         (
             self.state,
             self.forc_flux,
@@ -227,33 +212,20 @@ impl HydroStep {
             self.vert_flux,
             self.vap_flux,
             self.q_in,
-            self.lat_flux_ext,
-            self.vert_flux_ext,
         )
     }
 
-    pub fn __setstate__(&mut self, state: (f64, f64, f64, f64, f64, f64, f64, f64)) {
-        let (
-            state_val,
-            forc_flux,
-            lat_flux,
-            vert_flux,
-            vap_flux,
-            q_in,
-            lat_flux_ext,
-            vert_flux_ext,
-        ) = state;
+    pub fn __setstate__(&mut self, state: (f64, f64, f64, f64, f64, f64)) {
+        let (state_val, forc_flux, lat_flux, vert_flux, vap_flux, q_in) = state;
         self.state = state_val;
         self.forc_flux = forc_flux;
         self.lat_flux = lat_flux;
         self.vert_flux = vert_flux;
         self.vap_flux = vap_flux;
         self.q_in = q_in;
-        self.lat_flux_ext = lat_flux_ext;
-        self.vert_flux_ext = vert_flux_ext;
     }
 
-    pub fn __getnewargs__(&self) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+    pub fn __getnewargs__(&self) -> (f64, f64, f64, f64, f64, f64) {
         (
             self.state,
             self.forc_flux,
@@ -261,8 +233,6 @@ impl HydroStep {
             self.vert_flux,
             self.vap_flux,
             self.q_in,
-            self.lat_flux_ext,
-            self.vert_flux_ext,
         )
     }
 
@@ -342,11 +312,6 @@ impl RtForcing {
     fn set_conc_in<'py>(&mut self, py: Python<'py>, arr: PyReadonlyArray1<f64>) -> PyResult<()> {
         self._conc_in = arr.to_owned_array();
         Ok(())
-    }
-
-    #[getter]
-    fn q_out(&self) -> f64 {
-        self.hydro_step.lat_flux_ext + self.hydro_step.vert_flux_ext
     }
 
     pub fn print_forc(&self) -> () {

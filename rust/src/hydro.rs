@@ -64,8 +64,6 @@ impl HydrologicZone {
             vert_flux: self.vert_flux(s_new, &d),
             vap_flux: self.vap_flux(s_new, &d),
             q_in: d.q_in,
-            lat_flux_ext: self.lat_flux_ext(s_new, &d),
-            vert_flux_ext: self.vert_flux_ext(s_new, &d),
         })
     }
 
@@ -95,14 +93,6 @@ impl HydrologicZone {
         0.0
     }
 
-    pub fn lat_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        0.0
-    }
-
-    pub fn vert_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        0.0
-    }
-
     pub fn param_list(&self) -> Vec<f64> {
         Vec::new()
     }
@@ -119,8 +109,6 @@ impl HydrologicZone {
             format!("q_vap_{}", self.name()),
             format!("q_lat_{}", self.name()),
             format!("q_vert_{}", self.name()),
-            format!("q_lat_ext_{}", self.name()),
-            format!("q_vert_ext_{}", self.name()),
         ]
     }
 
@@ -203,6 +191,10 @@ impl SnowZone {
 
     pub fn mass_balance(&self, s: f64, d: &HydroForcing) -> f64 {
         // Net water flux [mm/d] = q_in + accumulation (forc) - melt out (vert).
+        // Melt-season precip lands on the zone (forc) and leaves again in the
+        // same step (folded into vert), so it cancels here exactly: storage
+        // dynamics are identical to the pre-`_ext` semantics, to floating-
+        // point rounding only.
         let q_in = Velocity::new::<millimeter_per_day>(d.q_in);
         let q_forc = Velocity::new::<millimeter_per_day>(self.forc_flux(s, d));
         let q_vert = Velocity::new::<millimeter_per_day>(self.vert_flux(s, d));
@@ -211,7 +203,9 @@ impl SnowZone {
 
     pub fn __implicit_eulers_func(&self, s: f64, s_0: f64, d: &HydroForcing, dt: f64) -> f64 {
         // Implicit-Euler residual: (s0 - s) [mm] + dt [days] * mass_balance [mm/d]
-        // (M0 spike: Length - Length + Time * Velocity).
+        // (M0 spike: Length - Length + Time * Velocity). Melt-season precip
+        // cancels inside mass_balance (see above), leaving the residual — and
+        // therefore the storage update — unchanged from the old semantics.
         let s0 = Length::new::<millimeter>(s_0);
         let sn = Length::new::<millimeter>(s);
         let tdt = Time::new::<day>(dt);
@@ -243,8 +237,6 @@ impl SnowZone {
             vert_flux: self.vert_flux(s_new, &d),
             vap_flux: self.vap_flux(s_new, &d),
             q_in: d.q_in,
-            lat_flux_ext: self.lat_flux_ext(s_new, &d),
-            vert_flux_ext: self.vert_flux_ext(s_new, &d),
         })
     }
 
@@ -253,13 +245,10 @@ impl SnowZone {
     }
 
     fn forc_flux(&self, s: f64, d: &HydroForcing) -> f64 {
-        // Snow accumulation [mm/d]: full precip when T <= freeze threshold tt.
-        let precip = Velocity::new::<millimeter_per_day>(d.precip);
-        if d.temp <= self.tt {
-            precip.get::<millimeter_per_day>()
-        } else {
-            0.0
-        }
+        // All precipitation lands on the zone [mm/d], cold or warm: when
+        // T > tt the melt-season rain is passed straight through by
+        // `vert_flux` in the same step, so it never accumulates.
+        Velocity::new::<millimeter_per_day>(d.precip).get::<millimeter_per_day>()
     }
 
     fn lat_flux(&self, s: f64, d: &HydroForcing) -> f64 {
@@ -267,33 +256,23 @@ impl SnowZone {
     }
 
     fn vert_flux(&self, s: f64, d: &HydroForcing) -> f64 {
-        // Meltout [mm/d] = min(s, fmax * (T - tt)). `fmax` is a mm-per-K melt
-        // coefficient (M0 spike: Length/Interval * Interval -> length); the
-        // delta is a TemperatureInterval (1 °C delta == 1 K delta exactly),
-        // while absolute °C stays raw f64 (kelvin-only TT in uom 0.38).
+        // Melt-season outflow [mm/d] = meltout + precip. `fmax` is a
+        // mm-per-K melt coefficient (M0 spike: Length/Interval * Interval ->
+        // length); the delta is a TemperatureInterval (1 °C delta == 1 K delta
+        // exactly), while absolute °C stays raw f64 (kelvin-only TT in uom
+        // 0.38). Melt-season rain folds into this flux (both terms are mm/d);
+        // the matching precip entry in `forc_flux` cancels it in the storage
+        // residual, so storage is unchanged to floating-point rounding.
         if d.temp > self.tt {
             let d_t = TemperatureInterval::new::<kelvin_interval>(d.temp - self.tt);
             let melt: Length = Length::new::<millimeter>(self.fmax)
                 / TemperatureInterval::new::<kelvin_interval>(1.0)
                 * d_t;
-            s.min(melt.get::<millimeter>())
-        } else {
-            0.0
-        }
-    }
-
-    fn lat_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        self.lat_flux(s, d)
-    }
-
-    fn vert_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        // External loss [mm/d] = meltout (vert) + fresh snowfall (precip).
-        if d.temp > self.tt {
-            let q_melt = Velocity::new::<millimeter_per_day>(self.vert_flux(s, d));
+            let q_melt = Velocity::new::<millimeter_per_day>(s.min(melt.get::<millimeter>()));
             let q_precip = Velocity::new::<millimeter_per_day>(d.precip);
             (q_melt + q_precip).get::<millimeter_per_day>()
         } else {
-            return self.vert_flux(s, d);
+            0.0
         }
     }
 
@@ -462,8 +441,6 @@ impl SurfaceZone {
             vert_flux: self.vert_flux(s_new, &d),
             vap_flux: self.vap_flux(s_new, &d),
             q_in: d.q_in,
-            lat_flux_ext: self.lat_flux_ext(s_new, &d),
-            vert_flux_ext: self.vert_flux_ext(s_new, &d),
         })
     }
 
@@ -490,14 +467,6 @@ impl SurfaceZone {
         // Recharge [mm/d] = q_in * (s/fc)^beta. Runtime exponent (powf — uom
         // 0.38 has integer-only powers), so kept raw f64.
         d.q_in * (s / self.fc).powf(self.beta)
-    }
-
-    fn lat_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        self.lat_flux(s, d)
-    }
-
-    fn vert_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        self.vert_flux(s, d)
     }
 
     fn param_list(&self) -> Vec<f64> {
@@ -653,8 +622,6 @@ impl SubsurfaceZone {
             vert_flux: self.vert_flux(s_new, &d),
             vap_flux: self.vap_flux(s_new, &d),
             q_in: d.q_in,
-            lat_flux_ext: self.lat_flux_ext(s_new, &d),
-            vert_flux_ext: self.vert_flux_ext(s_new, &d),
         })
     }
 
@@ -680,14 +647,6 @@ impl SubsurfaceZone {
     fn vert_flux(&self, s: f64, d: &HydroForcing) -> f64 {
         // Vertical flux [mm/d]: state s (mm) capped by the `perc` parameter.
         s.min(self.perc)
-    }
-
-    fn lat_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        self.lat_flux(s, d)
-    }
-
-    fn vert_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        self.vert_flux(s, d)
     }
 
     fn param_list(&self) -> Vec<f64> {
@@ -836,8 +795,6 @@ impl SubsurfaceZoneB {
             vert_flux: self.vert_flux(s_new, &d),
             vap_flux: self.vap_flux(s_new, &d),
             q_in: d.q_in,
-            lat_flux_ext: self.lat_flux_ext(s_new, &d),
-            vert_flux_ext: self.vert_flux_ext(s_new, &d),
         })
     }
 
@@ -862,14 +819,6 @@ impl SubsurfaceZoneB {
 
     fn vert_flux(&self, s: f64, d: &HydroForcing) -> f64 {
         0.0
-    }
-
-    fn lat_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        self.lat_flux(s, d)
-    }
-
-    fn vert_flux_ext(&self, s: f64, d: &HydroForcing) -> f64 {
-        self.vert_flux(s, d)
     }
 
     fn param_list(&self) -> Vec<f64> {

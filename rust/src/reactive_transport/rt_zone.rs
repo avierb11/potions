@@ -668,19 +668,18 @@ impl RtZone {
     ///
     /// This is the pure bookkeeping the Gauss-Seidel coupling consumes:
     /// downstream zones of the same step derive their incoming concentration
-    /// from these masses. The arithmetic is exactly the one a normal step
-    /// used to inline before returning the masses as part of its result:
+    /// from these masses. Exported moles are the post-reaction concentration
+    /// times the internal water flux, split by route:
     ///
     /// ```text
-    /// tot_moles_out = min_zero(c_after_eq * q_internal + q_external * c_in)
-    /// lat_mass      = tot_moles_out * lat_flux_ext / (q_internal + q_external)
-    /// vert_mass     = tot_moles_out * vert_flux_ext / (q_internal + q_external)
+    /// lat_mass = c_after_eq * lat_flux
+    /// vert_mass = c_after_eq * vert_flux
     /// ```
     ///
     /// with `min_zero` zeroing the non-aqueous (mineral / exchange) entries,
     /// since only the aqueous species are mobile. When the zone has no
-    /// outgoing water (`q_internal + q_external <= 1e-6`), both masses are
-    /// the `ZERO_CONC` sentinel instead.
+    /// outgoing water (`q_internal <= 1e-6`), both masses are the
+    /// `ZERO_CONC` sentinel instead.
     ///
     /// The returned masses are in the *donor's own-area* units: no zone-area
     /// factor is applied here. The receiver applies it, through the
@@ -690,10 +689,7 @@ impl RtZone {
         c_after_eq: &Array1<molar>,
         d: &RtForcing,
     ) -> (Array1<moles>, Array1<moles>) {
-        let c_in: &Array1<molar> = &d._conc_in;
-        let q_int: f64 = d.hydro_step.q_internal(); // Water flux entering the zone
-        let q_ext: f64 = d.hydro_step.q_external(); // Water flux passing by the zone
-        let tot_moles_ext: Array1<f64> = q_ext * c_in; // Total moles that just pass through the zone and do not interact with mass balance
+        let q_int: f64 = d.hydro_step.q_internal(); // Water leaving the zone
 
         let set_minerals_to_zero = |conc: Array1<f64>| {
             let mut x = conc.clone();
@@ -703,19 +699,10 @@ impl RtZone {
             x
         };
 
-        let tot_moles_out_internal: Array1<moles> = set_minerals_to_zero(c_after_eq * q_int); // Minerals are immobile
-
-        let tot_moles_out: Array1<moles> =
-            set_minerals_to_zero(&tot_moles_ext + tot_moles_out_internal);
-
-        let total_q_out_water: f64 = q_int + q_ext;
-        let frac_lat = d.hydro_step.lat_flux_ext / total_q_out_water;
-        let frac_vert = d.hydro_step.vert_flux_ext / total_q_out_water;
-
-        match q_int + q_ext > 1e-6 {
+        match q_int > 1e-6 {
             true => {
-                let lat: Array1<moles> = &tot_moles_out * frac_lat;
-                let vert: Array1<moles> = &tot_moles_out * frac_vert;
+                let lat: Array1<moles> = set_minerals_to_zero(c_after_eq * d.hydro_step.lat_flux);
+                let vert: Array1<moles> = set_minerals_to_zero(c_after_eq * d.hydro_step.vert_flux);
                 (lat, vert)
             }
             false => {
