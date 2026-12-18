@@ -59,8 +59,9 @@ from .result_saving import (
 
 # ==== Constants ==== #
 OUTPUT_COLUMNS_PER_ZONE: Final[int] = (
-    # Number of columns for each zone in the output. Includes 1 state + 6 fluxes (4 normal + 2 external)
-    8
+    # Number of columns for each zone in the output. Includes 1 state + 5 fluxes
+    # (q_forc, q_vap, q_lat, q_vert, q_in)
+    6
 )
 # =================== #
 

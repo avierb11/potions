@@ -173,8 +173,6 @@ class HydroModelStep:
     lat_flux: np.ndarray
     vert_flux: np.ndarray
     q_in: np.ndarray
-    lat_flux_ext: np.ndarray
-    vert_flux_ext: np.ndarray
 
 
 @dataclass
@@ -186,8 +184,6 @@ class HydroSimulation:
     vert_flux: DataFrame
     vap_flux: DataFrame
     q_in: DataFrame
-    lat_flux_ext: DataFrame
-    vert_flux_ext: DataFrame
 
 
 @dataclass(frozen=True)

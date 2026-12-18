@@ -32,8 +32,6 @@ HYDRO_QUANTITY_PREFIXES: Final[tuple[tuple[str, str], ...]] = (
     ("lateral", "q_lat_"),
     ("vertical", "q_vert_"),
     ("inflow", "q_in_"),
-    ("external_lateral", "q_lat_ext_"),
-    ("external_vertical", "q_vert_ext_"),
 )
 # Must track `hydro_model.SIM_Q_NAME` and the measured-streamflow column
 # name used by `run_hydro_model`'s output assembly.
@@ -65,10 +63,6 @@ class HydroZoneResults:
         lateral: The zone's lateral (donor) flux (`q_lat_{zone}`).
         vertical: The zone's vertical flux (`q_vert_{zone}`).
         inflow: The zone's inflow (`q_in_{zone}`).
-        external_lateral: The zone's external lateral flux
-            (`q_lat_ext_{zone}`).
-        external_vertical: The zone's external vertical flux
-            (`q_vert_ext_{zone}`).
     """
 
     zone: str
@@ -78,8 +72,6 @@ class HydroZoneResults:
     lateral: Series
     vertical: Series
     inflow: Series
-    external_lateral: Series
-    external_vertical: Series
 
 
 @dataclass
@@ -207,16 +199,6 @@ class HydroModelResults:
     def inflow(self) -> DataFrame:
         """Inflow per zone: the `q_in_{zone}` columns."""
         return self._quantity_frame("inflow")
-
-    @property
-    def external_lateral(self) -> DataFrame:
-        """External lateral flux per zone: the `q_lat_ext_{zone}` columns."""
-        return self._quantity_frame("external_lateral")
-
-    @property
-    def external_vertical(self) -> DataFrame:
-        """External vertical flux per zone: the `q_vert_ext_{zone}` columns."""
-        return self._quantity_frame("external_vertical")
 
     @property
     def simulated_streamflow(self) -> Series:

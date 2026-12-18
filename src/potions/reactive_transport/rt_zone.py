@@ -104,9 +104,7 @@ def get_hydro_steps(sim_res: DataFrame) -> NDArray:
         q_forc: NDArray = sim_res[f"q_forc_{z}"].to_numpy()
         q_vap: NDArray = sim_res[f"q_vap_{z}"].to_numpy()
         q_lat: NDArray = sim_res[f"q_lat_{z}"].to_numpy()
-        q_lat_ext: NDArray = sim_res[f"q_lat_ext_{z}"].to_numpy()
         q_vert: NDArray = sim_res[f"q_vert_{z}"].to_numpy()
-        q_vert_ext: NDArray = sim_res[f"q_vert_ext_{z}"].to_numpy()
         q_in: NDArray = sim_res[f"q_in_{z}"].to_numpy()
 
         for j in range(len(state)):
@@ -115,9 +113,7 @@ def get_hydro_steps(sim_res: DataFrame) -> NDArray:
                 forc_flux=q_forc[j],
                 vap_flux=q_vap[j],
                 lat_flux=q_lat[j],
-                lat_flux_ext=q_lat_ext[j],
                 vert_flux=q_vert[j],
-                vert_flux_ext=q_vert_ext[j],
                 q_in=q_in[j],
             )
 

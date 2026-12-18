@@ -37,8 +37,9 @@ from .utils import (
 # ==== Constants and types ==== #
 f64 = np.float64
 OUTPUT_COLUMNS_PER_ZONE: Final[int] = (
-    # Number of columns for each zone in the output. Includes 1 state + 6 fluxes (4 normal + 2 external)
-    8
+    # Number of columns for each zone in the output. Includes 1 state + 5 fluxes
+    # (q_forc, q_vap, q_lat, q_vert, q_in)
+    6
 )
 SIM_Q_NAME: Final[str] = "streamflow_sim"
 # ============================= #
@@ -513,8 +514,6 @@ class HydrologicalModel:
                 f"q_lat_{zone_name}",
                 f"q_vert_{zone_name}",
                 f"q_in_{zone_name}",
-                f"q_lat_ext_{zone_name}",
-                f"q_vert_ext_{zone_name}",
             ]
         return col_names
 
@@ -1264,8 +1263,6 @@ class HydrologicalModel:
         lat_fluxes: np.ndarray = new_states.copy()
         vert_fluxes: np.ndarray = new_states.copy()
         q_ins: np.ndarray = new_states.copy()
-        lat_ext_fluxes: np.ndarray = new_states.copy()
-        vert_ext_fluxes: np.ndarray = new_states.copy()
 
         i: int
         zone: HydrologicZone
@@ -1276,11 +1273,9 @@ class HydrologicalModel:
         ):
             num_fluxes = i + 1
             if num_fluxes > 0:
-                q_in_lat = np.dot(
-                    self.lat_mat_scaled[i, :num_fluxes], lat_ext_fluxes[: i + 1]
-                )
+                q_in_lat = np.dot(self.lat_mat_scaled[i, :num_fluxes], lat_fluxes[: i + 1])
                 q_in_vert = np.dot(
-                    self.vert_mat_scaled[i, :num_fluxes], vert_ext_fluxes[: i + 1]
+                    self.vert_mat_scaled[i, :num_fluxes], vert_fluxes[: i + 1]
                 )
             else:
                 q_in_lat, q_in_vert = 0.0, 0.0
@@ -1350,8 +1345,6 @@ class HydrologicalModel:
             lat_fluxes[i] = step_res.lat_flux
             vert_fluxes[i] = step_res.vert_flux
             q_ins[i] = d_i_zone.q_in
-            lat_ext_fluxes[i] = step_res.lat_flux_ext
-            vert_ext_fluxes[i] = step_res.vert_flux_ext
 
         return HydroModelStep(
             state=new_states,
@@ -1360,8 +1353,6 @@ class HydrologicalModel:
             lat_flux=lat_fluxes,
             vert_flux=vert_fluxes,
             q_in=q_ins,
-            lat_flux_ext=lat_ext_fluxes,
-            vert_flux_ext=vert_ext_fluxes,
         )
 
     def run_hydro_model(
@@ -1476,8 +1467,6 @@ class HydrologicalModel:
                 fluxes[t_idx, :, 2] = np.array(step_res.lat_flux)
                 fluxes[t_idx, :, 3] = np.array(step_res.vert_flux)
                 fluxes[t_idx, :, 4] = np.array(step_res.q_in)
-                fluxes[t_idx, :, 5] = np.array(step_res.lat_flux_ext)
-                fluxes[t_idx, :, 6] = np.array(step_res.vert_flux_ext)
                 # Convert state back to array for the next iteration
                 state = np.array(step_res.state)
             except ValueError as e:
@@ -1499,12 +1488,6 @@ class HydrologicalModel:
             full_array[:, OUTPUT_COLUMNS_PER_ZONE * i + 3] = fluxes[:, i, 2]  # Lateral
             full_array[:, OUTPUT_COLUMNS_PER_ZONE * i + 4] = fluxes[:, i, 3]  # Vertical
             full_array[:, OUTPUT_COLUMNS_PER_ZONE * i + 5] = fluxes[:, i, 4]  # q_in
-            full_array[:, OUTPUT_COLUMNS_PER_ZONE * i + 6] = fluxes[
-                :, i, 5
-            ]  # Lateral (external)
-            full_array[:, OUTPUT_COLUMNS_PER_ZONE * i + 7] = fluxes[
-                :, i, 6
-            ]  # Vertical (external)
 
         col_names: list[str] = self.get_hydro_column_names()
 
