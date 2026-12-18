@@ -22,7 +22,7 @@ time step with three arguments:
   mm/day), and
 - `dt` — the step length (days).
 
-It must return a `pt.HydroStep` with eight fields. Two facts are essential:
+It must return a `pt.HydroStep` with six fields. Two facts are essential:
 
 - **Fluxes are rates** (mm/day), not amounts. The engine integrates them with
   `dt`. The new storage must satisfy the water-balance identity
@@ -33,10 +33,14 @@ It must return a `pt.HydroStep` with eight fields. Two facts are essential:
 
   which `run_hydro_model(..., check_water_balance=True)` verifies for you.
 
-- **The `_ext` fluxes are what the engine routes between zones.** Every
-  built-in zone sets `lat_flux_ext = lat_flux` and `vert_flux_ext =
-  vert_flux`. If you report an internal flux but leave its `_ext` twin at
-  zero, water will silently *not* move between zones. Mirror them.
+- **`lat_flux` and `vert_flux` are what the engine routes between zones.**
+  There is no pass-through channel: every bit of water leaving your zone must
+  travel through these internal fluxes, and the engine hands exactly them to
+  the zones below and alongside. If a zone genuinely needs a bypass (the
+  built-in snow zone does), fold it into `vert_flux` and offset it with
+  `forc_flux` so the water balance above still closes — the snow zone lets
+  melt-season precipitation land via `forc_flux` and leave again in the same
+  step through `vert_flux`, so the two cancel and storage only tracks melt.
 
 ## 1. A custom soil zone
 
@@ -61,8 +65,6 @@ class LinearReservoir(pt.HydrologicZone):
             vert_flux=release,
             vap_flux=0.0,
             q_in=d.q_in,
-            lat_flux_ext=0.0,
-            vert_flux_ext=release,  # route the release downward
         )
 ```
 
@@ -97,8 +99,6 @@ class BaseflowZone(pt.HydrologicZone):
             vert_flux=0.0,  # bottom zone: nothing passes downward
             vap_flux=0.0,
             q_in=d.q_in,
-            lat_flux_ext=baseflow,
-            vert_flux_ext=0.0,
         )
 ```
 

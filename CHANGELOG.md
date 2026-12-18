@@ -244,6 +244,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 > **Breaking changes** — the following alter public behavior or APIs.
 
+- **`_ext` flux fields are removed from `HydroStep`, and the output schema
+  shrinks to 6 columns per zone.** `HydroStep` drops its `lat_flux_ext` /
+  `vert_flux_ext` fields — the constructor now takes 6 arguments (`state`,
+  `forc_flux`, `lat_flux`, `vert_flux`, `vap_flux`, `q_in`). The internal
+  fluxes are now what the engine routes between zones, so there is no
+  pass-through channel and every bit of water leaving a zone must travel
+  through `lat_flux` / `vert_flux`; correspondingly, the `q_lat_ext_*` /
+  `q_vert_ext_*` result columns are gone (`OUTPUT_COLUMNS_PER_ZONE` 8 → 6).
+  The built-in snow zone's melt-season bookkeeping changes to match: all
+  precipitation lands via `q_forc`, and melt-season rain folds into `q_vert`
+  in the same step, offsetting exactly so storage only tracks melt. For the
+  reactive-transport model this is a behaviour change — melt-season
+  precipitation now mixes with the pack's chemistry instead of passing through
+  it. Hydrology itself (storage, routing, streamflow) is unchanged to
+  floating-point rounding. Old saved DataFrames remain readable through the
+  name-based result APIs; `HydroStep` / `RtForcing` objects pickled by a
+  previous release can no longer be unpickled.
 - **Reaction-first mineral kinetics: stoichiometry and equilibrium
   constants moved from minerals onto reactions.** `MineralSpecies` is
   now `{name, molar_mass, molar_volume}`; `TstReaction` and
