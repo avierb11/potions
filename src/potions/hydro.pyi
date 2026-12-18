@@ -51,6 +51,15 @@ class SurfaceZone(HydrologicZone):
     name: str = "surface"
 
 @dataclass
+class SurfaceZoneV2(HydrologicZone):
+    fc: float = 100.0
+    lp: float = 0.5
+    kperc: float = 0.1
+    k0: float = 0.1
+    thr: float = 10.0
+    name: str = "surface"
+
+@dataclass
 class SubsurfaceZone(HydrologicZone):
     k: float = 1e-3
     alpha: float = 1.0

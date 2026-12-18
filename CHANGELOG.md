@@ -239,6 +239,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the fix is behaviour-neutral for equal-split models, and a slow test runs
   `mypy` over both spellings of the coupling call to prove the wrong one is
   refused.
+- **`SurfaceZoneV2`**: an additional surface (soil) zone with
+  storage-driven gravity percolation.  Its vertical flux is
+  `kperc * max(s - fc, 0)` — water above field capacity `fc` drains under
+  gravity independently of incoming flux, so percolation continues through
+  dry spells and storage relaxes toward `fc`, while water at or below
+  field capacity is capillary-held and does not move.  This replaces the
+  input-gated splitter `q_in * (s / fc) ** beta` of `SurfaceZone`; the
+  `beta` parameter is gone in V2 and its slot is taken by the per-day
+  percolation rate `kperc` (default 0.1/day, calibration range
+  `(0.0, 1.0)`).  The remaining parameters (`fc`, `lp`, `k0`, `thr`),
+  defaults, initial state, lateral and evapotranspiration laws, and the
+  step mass-balance identity match `SurfaceZone`.  `SurfaceZone` itself is
+  unchanged, so existing models are unaffected; export from `potions`
+  included.
 
 ### Changed
 

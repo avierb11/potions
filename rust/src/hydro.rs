@@ -542,6 +542,216 @@ impl SurfaceZone {
     }
 }
 
+/// A surface (soil) bucket whose vertical percolation is storage-driven: water
+/// above field capacity drains under gravity at `kperc` per day per mm of
+/// excess storage, independently of incoming flux. This replaces the
+/// input-gated splitter `q_in * (s / fc)^beta` of [`SurfaceZone`], so drainage
+/// continues through dry spells and storage relaxes toward `fc`; water at or
+/// below field capacity is capillary-held and does not move.
+#[pyclass(from_py_object, extends=HydrologicZone)]
+#[derive(Clone, Debug)]
+pub struct SurfaceZoneV2 {
+    #[pyo3(get, set)]
+    fc: f64,
+    #[pyo3(get, set)]
+    lp: f64,
+    #[pyo3(get, set)]
+    kperc: f64,
+    #[pyo3(get, set)]
+    k0: f64,
+    #[pyo3(get, set)]
+    thr: f64,
+}
+
+#[pymethods]
+impl SurfaceZoneV2 {
+    #[new]
+    #[pyo3(signature=(fc=100.0, lp=0.5, kperc=0.1, k0=0.1, thr=10.0, name="surface".to_owned()))]
+    fn new(
+        fc: f64,
+        lp: f64,
+        kperc: f64,
+        k0: f64,
+        thr: f64,
+        name: String,
+    ) -> PyClassInitializer<Self> {
+        let parent = HydrologicZone::new(name);
+        let child = Self {
+            fc,
+            lp,
+            kperc,
+            k0,
+            thr,
+        };
+        PyClassInitializer::from(parent).add_subclass(child)
+    }
+
+    #[staticmethod]
+    fn default(py: Python<'_>) -> PyResult<Bound<'_, Self>> {
+        // 1. Create the initializer (the blueprint)
+        let initializer = PyClassInitializer::from(HydrologicZone::new(Self::base_name()))
+            .add_subclass(Self {
+                fc: 100.0,
+                lp: 0.5,
+                kperc: 0.1,
+                k0: 0.1,
+                thr: 10.0,
+            });
+
+        // 2. Use Bound::new to allocate the object on the Python heap
+        // This is the "magic" step that consumes the initializer
+        let bound_instance = Bound::new(py, initializer)?;
+
+        Ok(bound_instance)
+    }
+
+    pub fn __implicit_eulers_func(&self, s: f64, s_0: f64, d: &HydroForcing, dt: f64) -> f64 {
+        // Implicit-Euler residual: (s0 - s) [mm] + dt [days] * mass_balance [mm/d].
+        // Typed per M0 spike test 5 (Length + Time * Velocity).
+        let s0 = Length::new::<millimeter>(s_0);
+        let sn = Length::new::<millimeter>(s);
+        let tdt = Time::new::<day>(dt);
+        let mb = Velocity::new::<millimeter_per_day>(self.mass_balance(s, d));
+        (s0 - sn + tdt * mb).get::<millimeter>()
+    }
+
+    pub fn mass_balance(&self, s: f64, d: &HydroForcing) -> f64 {
+        // Net water flux [mm/d] = q_in + forced - vertical - lateral - vapour.
+        let q_in = Velocity::new::<millimeter_per_day>(d.q_in);
+        let q_forc = Velocity::new::<millimeter_per_day>(self.forc_flux(s, d));
+        let q_vert = Velocity::new::<millimeter_per_day>(self.vert_flux(s, d));
+        let q_lat = Velocity::new::<millimeter_per_day>(self.lat_flux(s, d));
+        let q_vap = Velocity::new::<millimeter_per_day>(self.vap_flux(s, d));
+        (q_in + q_forc - q_vert - q_lat - q_vap).get::<millimeter_per_day>()
+    }
+
+    pub fn step(&self, s_0: f64, d: HydroForcing, dt: f64) -> PyResult<HydroStep> {
+        let f = |s| self.__implicit_eulers_func(s, s_0, &d, dt);
+        let s_new = match find_root_rust(f, s_0) {
+            Ok(v) => v.max(0.0),
+            Err(e) => match bisect_rust(f, 1000.0) {
+                Ok(v) => v,
+                Err(e) => {
+                    let err_msg: String = match e {
+                        ScalarRootFindingError::IterationError() => "Exceeded iterations".into(),
+                        ScalarRootFindingError::NanError() => "Got NaN value".into(),
+                    };
+                    let msg = format!("Failed to find root in Python step: {}", err_msg);
+                    return Err(crate::ScalarRootFindingError::new_err(msg));
+                }
+            },
+        };
+
+        Ok(HydroStep {
+            state: s_new,
+            forc_flux: self.forc_flux(s_new, &d),
+            lat_flux: self.lat_flux(s_new, &d),
+            vert_flux: self.vert_flux(s_new, &d),
+            vap_flux: self.vap_flux(s_new, &d),
+            q_in: d.q_in,
+        })
+    }
+
+    fn forc_flux(&self, s: f64, d: &HydroForcing) -> f64 {
+        0.0
+    }
+
+    fn vap_flux(&self, s: f64, d: &HydroForcing) -> f64 {
+        // ET loss [mm/d] = pet * min(s/(fc*lp), 1.0); saturation is a Ratio
+        // (same-dim division -> `.value` is the raw dimensionless number, M0 test 8).
+        let pet = Velocity::new::<millimeter_per_day>(d.pet);
+        let saturation =
+            (Length::new::<millimeter>(s) / Length::new::<millimeter>(self.fc * self.lp)).value;
+        (pet * saturation.min(1.0)).get::<millimeter_per_day>()
+    }
+
+    fn lat_flux(&self, s: f64, d: &HydroForcing) -> f64 {
+        // Lateral outflow [mm/d]: `k0` is a per-day rate parameter (outside the
+        // uom-annotated quantities), so the term stays raw f64. s, thr: mm.
+        (self.k0 * (s - self.thr)).max(0.0)
+    }
+
+    fn vert_flux(&self, s: f64, _d: &HydroForcing) -> f64 {
+        // Gravity percolation [mm/d] = kperc * max(s - fc, 0). `kperc` is a
+        // per-day rate (raw f64, same style as lat_flux); s, fc: mm. Storage-
+        // driven, so drainage continues after inflow stops and relaxes storage
+        // toward field capacity; at or below fc the water is capillary-held.
+        self.kperc * (s - self.fc).max(0.0)
+    }
+
+    fn param_list(&self) -> Vec<f64> {
+        vec![self.fc, self.lp, self.kperc, self.k0, self.thr]
+    }
+
+    #[staticmethod]
+    fn parameter_names() -> Vec<String> {
+        vec![
+            "fc".to_owned(),
+            "lp".to_owned(),
+            "kperc".to_owned(),
+            "k0".to_owned(),
+            "thr".to_owned(),
+        ]
+    }
+
+    #[staticmethod]
+    fn num_parameters() -> usize {
+        5
+    }
+
+    #[staticmethod]
+    fn base_name() -> String {
+        "surface_v2".to_owned()
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(natural_scales=true))]
+    fn default_parameter_range(natural_scales: bool) -> HashMap<String, (f64, f64)> {
+        HashMap::from([
+            ("fc".to_owned(), (50.0, 1_000.0)),
+            ("lp".to_owned(), (0.05, 1.0)),
+            ("kperc".to_owned(), (0.0, 1.0)),
+            ("k0".to_owned(), (0.0, 1.0)),
+            ("thr".to_owned(), (0.0, 1_000.0)),
+        ])
+    }
+
+    #[staticmethod]
+    fn default_init_state() -> f64 {
+        25.0
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(arr, natural_scales=true))]
+    fn from_array<'py>(
+        py: Python<'py>,
+        arr: PyReadonlyArray1<f64>,
+        natural_scales: bool,
+    ) -> PyResult<Bound<'py, Self>> {
+        let vals: Vec<f64> = arr.to_vec().expect("Failed to get parameters");
+        if vals.len() != Self::num_parameters() {
+            return Err(PyValueError::new_err("Wrong number of arguments"));
+        } else {
+            let child: PyClassInitializer<Self> = Self::new(
+                vals[0],
+                vals[1],
+                vals[2],
+                vals[3],
+                vals[4],
+                Self::base_name(),
+            );
+
+            return Bound::new(py, child);
+        }
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "SurfaceZoneV2(fc={:.2},lp={:.2},kperc={:.2},k0={:.2},thr={:.2})",
+            self.fc, self.lp, self.kperc, self.k0, self.thr
+        )
+    }
+}
+
 #[pyclass(from_py_object, extends=HydrologicZone)]
 #[derive(Clone, Debug)]
 pub struct SubsurfaceZone {

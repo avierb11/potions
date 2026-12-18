@@ -21,7 +21,9 @@ type molar_per_time = f64;
 
 use crate::{
     common_types::{HydroForcing, HydroStep, LapseRateParameters, RtForcing, RtStep},
-    hydro::{HydrologicZone, SnowZone, SubsurfaceZone, SubsurfaceZoneB, SurfaceZone},
+    hydro::{
+        HydrologicZone, SnowZone, SubsurfaceZone, SubsurfaceZoneB, SurfaceZone, SurfaceZoneV2,
+    },
     math::OptimizationError,
     reactive_transport::{
         database::{
@@ -64,6 +66,7 @@ fn core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SubsurfaceZoneB>()?;
     m.add_class::<SnowZone>()?;
     m.add_class::<SurfaceZone>()?;
+    m.add_class::<SurfaceZoneV2>()?;
     m.add_class::<HydrologicZone>()?;
 
     // Kinetic structures

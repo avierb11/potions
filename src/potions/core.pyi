@@ -150,6 +150,14 @@ class SurfaceZone(HydrologicZone):
     k0: float = 0.1
     thr: float = 10.0
 
+@dataclass
+class SurfaceZoneV2(HydrologicZone):
+    fc: float = 100.0
+    lp: float = 0.5
+    kperc: float = 0.1
+    k0: float = 0.1
+    thr: float = 10.0
+
 # Kinetic Structures
 class MonodParameters:
     monod_mat: np.ndarray
