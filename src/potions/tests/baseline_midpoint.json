@@ -1,6 +1,6 @@
 {
-  "hydro_sim_sha256": "20618adfff7dd9ec819b6126f606ab61dcca933b0de6d0954aeacf87e91da048",
-  "note": "Concentration-row objectives of the default GUI midpoint run, re-recorded for the snow-seeding fix: the frozen snow zones are now seeded with chemistry-free water (ZERO_CONC) instead of the measured river chemistry, so their meltwater no longer injects solute into the catchment (it had created ~15 mol/m^2 of phantom mass in the investigation run).  Only the reactive rows move; hydro_sim_sha256 is unchanged, proving the hydrology is untouched.  Proof: tests/test_data_record.py (TestSnowInitialSeeding) plus the ledger's mass-budget verification.",
+  "hydro_sim_sha256": "4932d0c546d31d4c31842bf97931b61318bd3869360114b207a6302d0430cafb",
+  "note": "Concentration-row objectives of the default GUI midpoint run.  The rt_objectives rows are unchanged from the snow-seeding re-record and still sit inside this fixture's deliberately loose band against the current run.  hydro_sim_sha256 was re-recorded for the removal of the _ext flux fields (lat_flux_ext / vert_flux_ext): the hydrology frame shrank from 53 to 41 columns, and the snow-zone storage residual now cancels precipitation algebraically, so the hydrology moves only ~1e-12.  That tiny shift flips the exact to_csv() bytes (hence the new hash), but the reactive objectives move by <=1e-12, well inside the rel=1e-9 RECORDED_* gate and this loose band, so RECORDED_RT_OBJECTIVES, RECORDED_LOAD_OBJECTIVES, and the concentration rows below are all unchanged.",
   "rt_objectives": {
     "Ca++": {
       "bias": 1.8678674560961266,

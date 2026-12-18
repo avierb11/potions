@@ -106,8 +106,6 @@ def test_hydro_model_step_construction() -> None:
         lat_flux=np.array([0.0, 0.0]),
         vert_flux=np.array([0.5, 0.5]),
         q_in=np.array([0.3, 0.3]),
-        lat_flux_ext=np.array([0.0, 0.0]),
-        vert_flux_ext=np.array([0.0, 0.0]),
     )
     assert list(step.state) == [1.0, 2.0]
 
@@ -134,8 +132,6 @@ def hydro_sim(index: pd.DatetimeIndex) -> DataFrame:
         "q_lat_",
         "q_vert_",
         "q_in_",
-        "q_lat_ext_",
-        "q_vert_ext_",
     ]
     data: dict[str, np.ndarray] = {}
     for prefix in prefixes:
@@ -200,8 +196,6 @@ def test_hydro_quantity_frame_relabels_and_orders(
         ("lateral", "q_lat_"),
         ("vertical", "q_vert_"),
         ("inflow", "q_in_"),
-        ("external_lateral", "q_lat_ext_"),
-        ("external_vertical", "q_vert_ext_"),
     ],
 )
 def test_hydro_all_quantity_frames(
@@ -254,7 +248,7 @@ def test_hydro_zone_view_matches_frame_columns(
     for quantity, prefix in [
         ("storage", "s_"),
         ("lateral", "q_lat_"),
-        ("external_vertical", "q_vert_ext_"),
+        ("vertical", "q_vert_"),
     ]:
         series: Series = getattr(view, quantity)
         np.testing.assert_array_equal(

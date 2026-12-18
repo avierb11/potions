@@ -73,8 +73,6 @@ def forcing(conc_in: NDArray[np.float64], forc_flux: float = 0.0) -> RtForcing:
         vert_flux=0.0,
         vap_flux=0.0,
         q_in=0.0,
-        lat_flux_ext=0.0,
-        vert_flux_ext=0.0,
     )
     hydro_forc = HydroForcing(
         precip=0.0,
@@ -91,12 +89,9 @@ def forcing_fluxes(
     conc_in: NDArray[np.float64],
     lat_flux: float,
     vert_flux: float,
-    lat_flux_ext: float,
-    vert_flux_ext: float,
 ) -> RtForcing:
-    """A forcing with explicit internal (`lat_flux` / `vert_flux`) and
-    external (`lat_flux_ext` / `vert_flux_ext`) water fluxes, for
-    exercising the outgoing-mass bookkeeping formula."""
+    """A forcing with explicit internal (`lat_flux` / `vert_flux`) water
+    fluxes, for exercising the outgoing-mass bookkeeping formula."""
     hydro_step = HydroStep(
         state=10.0,
         forc_flux=0.0,
@@ -104,8 +99,6 @@ def forcing_fluxes(
         vert_flux=vert_flux,
         vap_flux=0.0,
         q_in=0.0,
-        lat_flux_ext=lat_flux_ext,
-        vert_flux_ext=vert_flux_ext,
     )
     hydro_forc = HydroForcing(
         precip=0.0,
@@ -255,52 +248,45 @@ def test_step_with_solution_matches_step(zone: RtZone) -> None:
 # ===================== outgoing_mass ===================== #
 def test_outgoing_mass_formula(zone: RtZone) -> None:
     """`RtZone.outgoing_mass` implements the Gauss-Seidel coupling
-    bookkeeping: the exported moles are the pass-through external flux
-    (`q_external * c_in`) plus the state-weighted internal flux
-    (`q_internal * state`), with the mineral / exchange entries zeroed
-    (they are immobile), split by the external flux fractions of the total
-    outgoing water. A zone with no outgoing water at all reports the
-    1e-20 sentinel for every species, matching what the driver's coupling
-    buffers record for such a zone."""
+    bookkeeping: the exported moles are the post-reaction state times the
+    internal water fluxes (`lat_flux` laterally, `vert_flux` vertically),
+    with the mineral / exchange entries zeroed (they are immobile). A zone
+    with no outgoing water at all reports the 1e-20 sentinel for every
+    species, matching what the driver's coupling buffers record for such a
+    zone."""
     n_aq: int = zone.network.num_aqueous_species
     n_spec: int = len(C0)
     c_in: NDArray[np.float64] = np.full(n_spec, 1e-4)
 
-    # 1) Bypass only (no internal water): the full pass-through mass
-    #    (q_external = 2 + 1 = 3, i.e. 3e-4 per aqueous species) splits
-    #    by the external fractions 2/3 (lateral) and 1/3 (vertical).
-    d_bypass = forcing_fluxes(c_in, 0.0, 0.0, 2.0, 1.0)
-    lat, vert = zone.outgoing_mass(C0, d_bypass)
+    # 1) Mixed internal fluxes: per aqueous species the exported moles are
+    #    simply state * flux (0.3 lateral, 0.2 vertical). The incoming
+    #    concentration plays no role: there is no pass-through route.
+    d_mix = forcing_fluxes(c_in, 0.3, 0.2)
+    lat, vert = zone.outgoing_mass(C0, d_mix)
     lat = np.asarray(lat)
     vert = np.asarray(vert)
     for sp in range(n_aq):
-        assert lat[sp] == pytest.approx(2e-4)
-        assert vert[sp] == pytest.approx(1e-4)
+        assert lat[sp] == pytest.approx(0.3 * C0[sp])
+        assert vert[sp] == pytest.approx(0.2 * C0[sp])
     for sp in range(n_aq, n_spec):
         assert lat[sp] == 0.0
         assert vert[sp] == 0.0
 
-    # 2) Mixed internal (0.3 + 0.2 = 0.5) and external (0.9 + 0.4 - 0.5
-    #    = 0.8) water: per aqueous species the exported moles are
-    #    0.8 * c_in + 0.5 * state, split 0.9/1.3 lateral and 0.4/1.3
-    #    vertical of the total outgoing water (1.3).
-    q_int: float = 0.5
-    q_ext: float = 0.8
-    d_mix = forcing_fluxes(c_in, 0.3, 0.2, 0.9, 0.4)
-    lat, vert = zone.outgoing_mass(C0, d_mix)
+    # 2) Lateral only: all internal water leaves laterally, the vertical
+    #    route exports nothing.
+    d_lat = forcing_fluxes(c_in, 2.0, 0.0)
+    lat, vert = zone.outgoing_mass(C0, d_lat)
     lat = np.asarray(lat)
     vert = np.asarray(vert)
-    total: float = q_int + q_ext
     for sp in range(n_aq):
-        tot_out: float = q_ext * c_in[sp] + q_int * C0[sp]
-        assert lat[sp] == pytest.approx(tot_out * 0.9 / total)
-        assert vert[sp] == pytest.approx(tot_out * 0.4 / total)
+        assert lat[sp] == pytest.approx(2.0 * C0[sp])
+        assert vert[sp] == 0.0
     for sp in range(n_aq, n_spec):
         assert lat[sp] == 0.0
         assert vert[sp] == 0.0
 
     # 3) No outgoing water at all: the 1e-20 sentinel for every species.
-    d_dry = forcing_fluxes(c_in, 0.0, 0.0, 0.0, 0.0)
+    d_dry = forcing_fluxes(c_in, 0.0, 0.0)
     lat, vert = zone.outgoing_mass(C0, d_dry)
     assert np.all(np.asarray(lat) == 1e-20)
     assert np.all(np.asarray(vert) == 1e-20)

@@ -450,9 +450,7 @@ def hydro_sim_df(n: int) -> pd.DataFrame:
         df[f"q_forc_{z}"] = 0.1
         df[f"q_vap_{z}"] = 0.05
         df[f"q_lat_{z}"] = 0.0
-        df[f"q_lat_ext_{z}"] = 0.0
         df[f"q_vert_{z}"] = 0.05
-        df[f"q_vert_ext_{z}"] = 0.0
         df[f"q_in_{z}"] = 0.05
     return df
 

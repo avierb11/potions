@@ -233,10 +233,10 @@ def test_3_box_simple_model_steady_state_v2() -> None:
 
     output_df: DataFrame = results.simulation
 
-    # Output width: one state + 7 fluxes per zone, plus the simulated streamflow
+    # Output width: one state + 5 fluxes per zone, plus the simulated streamflow
     # column and one proportion column per river/streamflow zone.
     expected_width = (
-        8 * len(model.flat_model) + 1 + len(model.get_river_zone_ids())
+        6 * len(model.flat_model) + 1 + len(model.get_river_zone_ids())
     )
     assert output_df.shape == (
         num_steps,

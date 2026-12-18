@@ -69,9 +69,7 @@ def full_simulation(storage_values) -> pd.DataFrame:
         "q_forc_shallow",
         "q_vap_shallow",
         "q_lat_shallow",
-        "q_lat_ext_shallow",
         "q_vert_shallow",
-        "q_vert_ext_shallow",
         "q_in_shallow",
     ]:
         sim[flux] = np.linspace(0.0, 1.0, len(storage_values))
@@ -89,9 +87,9 @@ def test_get_hydro_steps_carries_per_zone_values() -> None:
     steps = get_hydro_steps(sim)
     cell = steps[0, 1]
     assert cell.state == pytest.approx(10.0)
-    # The 3 non-s_ column values at step 1 are 0.5 each.
+    # All flux columns are 0.5 at step 1 (midpoint of the linspace).
     assert cell.q_in == pytest.approx(0.5)
-    assert cell.lat_flux_ext == pytest.approx(0.5)
+    assert cell.lat_flux == pytest.approx(0.5)
     assert cell.vap_flux == pytest.approx(0.5)
 
 
@@ -105,14 +103,31 @@ def test_get_hydro_steps_multiple_zones() -> None:
             "q_forc_deep",
             "q_vap_deep",
             "q_lat_deep",
-            "q_lat_ext_deep",
             "q_vert_deep",
-            "q_vert_ext_deep",
             "q_in_deep",
         ]:
             sim[flux] = np.array([0.2, 0.4])
     steps = get_hydro_steps(sim)
     assert steps.shape == (2, 2)
+
+
+def test_get_hydro_steps_ignores_legacy_ext_columns() -> None:
+    """Frames that still carry the legacy `q_lat_ext_*` / `q_vert_ext_*`
+    columns (e.g. pickles or saved runs from before the `_ext` removal)
+    parse cleanly: the extra columns are ignored and the 6-field steps
+    come from the current-schema columns."""
+    sim = full_simulation([0.0, 10.0])
+    sim["q_lat_ext_shallow"] = np.array([99.0, 99.0])
+    sim["q_vert_ext_shallow"] = np.array([99.0, 99.0])
+    steps = get_hydro_steps(sim)
+    assert steps.shape == (1, 2)
+    cell = steps[0, 1]
+    assert cell.state == pytest.approx(10.0)
+    assert cell.forc_flux == pytest.approx(1.0)
+    assert cell.vap_flux == pytest.approx(1.0)
+    assert cell.lat_flux == pytest.approx(1.0)
+    assert cell.vert_flux == pytest.approx(1.0)
+    assert cell.q_in == pytest.approx(1.0)
 
 
 def misc() -> MiscData:

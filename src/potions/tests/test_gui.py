@@ -429,6 +429,15 @@ def load_baseline() -> Any:
     the deliberately loose band can absorb (DOC stayed inside it, but
     the fixture is re-recorded wholesale so it stays an exact record
     of the current run).  `hydro_sim_sha256` is unchanged.
+
+    It was re-recorded a fourth time for the removal of the `_ext`
+    flux fields (`lat_flux_ext` / `vert_flux_ext`): the hydrology
+    frame shrank from 53 to 41 columns and the snow-zone storage
+    residual moved only ~1e-12, so `hydro_sim_sha256` changed (the
+    exact `to_csv()` bytes flipped) while `RECORDED_RT_OBJECTIVES`,
+    `RECORDED_LOAD_OBJECTIVES`, and the concentration rows stayed
+    put -- the objectives drift by <=1e-12, far inside their rel=1e-9
+    and loose-band gates.  Only the hash was re-recorded.
     """
     path: Path = Path(__file__).parent / "baseline_midpoint.json"
     return json.loads(path.read_text())
@@ -4779,7 +4788,7 @@ class TestEndToEnd:
         assert rt is not None
 
         assert list(hydro.simulation.index) == list(input_data.forc.precip.index)
-        assert hydro.simulation.shape == (3287, 53)
+        assert hydro.simulation.shape == (3287, 41)
         assert hydro.simulation.columns[0] == "s_snow_hs"
         assert "streamflow_sim" in hydro.simulation.columns
         assert np.isfinite(hydro.objective_functions).all()
@@ -4812,9 +4821,11 @@ class TestEndToEnd:
             assert np.isfinite(rt_objectives[column]).all(), column
 
         baseline: Any = load_baseline()
-        # The hydrology is bitwise identical to the pre-change run:
-        # the generalized initialization feeds the reactive
-        # transport, never the hydrology (spec goal 6).
+        # The hash pins the exact hydrology frame; it was re-recorded
+        # when the `_ext` flux fields were removed (the frame shrank
+        # from 53 to 41 columns and the snow-zone storage residual
+        # moved ~1e-12, so the to_csv() bytes changed while the
+        # objectives did not).
         assert (
             hashlib.sha256(hydro.simulation.to_csv().encode()).hexdigest()
             == baseline["hydro_sim_sha256"]

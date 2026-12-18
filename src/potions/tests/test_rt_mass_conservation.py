@@ -362,9 +362,12 @@ def test_mypy_rejects_an_unweighted_coupling_matrix(tmp_path: Path) -> None:
 # current inventory via `q_vert`.  Zones run non-reactive, so transport is the
 # only process moving solute.
 #
-# Melt-season precipitation is zero on purpose: melt-season rain would bypass
-# the pack (`q_ext * c_in` pass-through) and deliver precip chemistry straight
-# to the surface zone, masking whether the *melt* carries the pack's inventory.
+# Melt-season precipitation is still zero on purpose.  It no longer bypasses
+# the pack -- melt-season rain now enters the well-mixed bucket and leaves with
+# mixed chemistry -- but it would still dilute the pack and add precip-chemistry
+# mass, masking whether the *melt* carries the pack's inventory.  With precip = 0
+# in the melt half, old and new fluxes coincide, so these runs stay numerically
+# unchanged by the `_ext` removal.
 # ---------------------------------------------------------------------------
 
 SEASONAL_ZONES: tuple[str, ...] = ("snow", "surface", "shallow", "deep")
@@ -387,32 +390,41 @@ def seasonal_model() -> HbvModel:
     return HbvModel(network=network, rt_zones=tracer_zones(network, SEASONAL_ZONES))
 
 
-def seasonal_forcing(steps: int) -> ForcingData:
-    """Cold first half (accumulation), warm second half (melt), no precip in melt."""
+def seasonal_forcing(
+    steps: int, precip: tuple[float, float] = (1.0, 0.0)
+) -> ForcingData:
+    """Cold first half (accumulation), warm second half (melt).
+
+    `precip` gives the (cold, warm) precipitation rates [mm/d]; the default
+    zeroes melt-season rain so these runs stay numerically unchanged by the
+    `_ext` removal.
+    """
     dates = pd.date_range("2020-01-01", periods=steps, freq="D")
     temp = np.where(np.arange(steps) < COLD_DAYS, -5.0, 5.0)
-    precip = np.where(np.arange(steps) < COLD_DAYS, 1.0, 0.0)
+    rates = np.where(np.arange(steps) < COLD_DAYS, precip[0], precip[1])
     return ForcingData(
-        precip=pd.Series(precip, index=dates),
+        precip=pd.Series(rates, index=dates),
         temp=pd.Series(temp, index=dates),
         pet=pd.Series(np.zeros(steps), index=dates),
     )
 
 
-def seasonal_run(precip_conc: float = TRACER_CONC) -> ModelResults:
+def seasonal_run(
+    precip_conc: float = TRACER_CONC, precip: tuple[float, float] = (1.0, 0.0)
+) -> ModelResults:
     """Chemistry-free seed everywhere; accumulation precipitation carries tracer."""
     model = seasonal_model()
     steps: int = 2 * COLD_DAYS
     init_conc = {
         name: ChemicalState(primary={TRACER: 0.0}) for name in SEASONAL_ZONES
     }
-    precip = np.full(
+    precip_arr = np.full(
         (len(model.surface_zone_ids), steps, get_chloride_network().num_species),
         precip_conc,
         dtype=np.float64,
     )
     return model.run_both_models(
-        seasonal_forcing(steps), precip, init_conc, save_results=False
+        seasonal_forcing(steps, precip), precip_arr, init_conc, save_results=False
     )
 
 
@@ -481,4 +493,80 @@ def test_snowpack_mass_budget_closes() -> None:
     assert abs(residual) <= 0.02 * inputs, (
         f"snowpack mass budget does not close: residual {residual:.3e} mol/m² "
         f"vs 2% of precipitation input {0.02 * inputs:.3e} mol/m²"
+    )
+
+
+def test_melt_season_precip_conserves_mass() -> None:
+    """Melt-season rain mixes into the pack instead of bypassing it.
+
+    Before the `_ext` removal, melt-season precipitation bypassed the *pack*:
+    it was routed past snow storage to the surface zone and left the snow zone
+    at pure precipitation chemistry (`q_ext * c_in` pass-through).  The bypass
+    was hydrologically conservative -- the water still reached downstream
+    storage through the external-flux routing -- so the whole-catchment budget
+    below closes under both old and new semantics and acts as a conservation
+    pin, not a discriminator.  Here the warm half carries the same rate and
+    chemistry as the cold half, and every drop now enters the well-mixed pack:
+    the theoretical input (precip x precip_conc over all steps) must equal the
+    mass the zones retain plus the mass exported past the bottom zone (each
+    zone's lateral flux carries its end-of-step chemistry out), to
+    Euler-truncation order.
+
+    Truncation runs through the whole four-zone cascade -- the pack's own
+    0.41% (see `test_snowpack_mass_budget_closes`) plus surface/shallow/deep
+    through-flow and the melt-transition jump at t = COLD_DAYS -- measured at
+    2.2% of input here.  The 2.5% tolerance mirrors the existing budget test's
+    style (`abs(residual) <= X * inputs`) at cascade scale.
+
+    The discriminator is the export chemistry: it must sit strictly between
+    the pack's cold-end chemistry and the precipitation concentration.  Under
+    the old bypass semantics the pack never saw melt-season precip, its
+    chemistry froze at the cold-end value, and the internal export equalled
+    that frozen chemistry exactly; under the new semantics the pack relaxes
+    toward `BUDGET_CONC` from below while melt water leaves with it, so the
+    flux-weighted export lands strictly inside the interval (measured here:
+    0.0992 < 0.0996 < 0.1).  Pure pass-through sits at the top of the
+    interval; the frozen old export sits at the bottom.
+    """
+    results = seasonal_run(BUDGET_CONC, precip=(1.0, 1.0))
+    hyd = results.hydro.simulation
+    conc = {
+        name: results.rt.simulation[f"{TRACER}_{name}"].to_numpy()
+        for name in SEASONAL_ZONES
+    }
+    stor = {name: hyd[f"s_{name}"].to_numpy() for name in SEASONAL_ZONES}
+    steps: int = 2 * COLD_DAYS
+    mass = np.array(
+        [sum(conc[z][t] * stor[z][t] for z in SEASONAL_ZONES) for t in range(steps)]
+    )
+    inputs: float = steps * 1.0 * BUDGET_CONC
+    exported: float = sum(
+        float(np.sum(hyd[f"q_lat_{z}"].to_numpy() * conc[z]))
+        for z in SEASONAL_ZONES
+    )
+    residual: float = inputs - exported - mass[-1]
+    assert abs(residual) <= 0.025 * inputs, (
+        f"whole-catchment mass budget does not close: residual {residual:.3e} "
+        f"mol/m² vs 2.5% of precipitation input {0.025 * inputs:.3e} mol/m²"
+    )
+    # The discriminator: the flux-weighted melt-season export chemistry must
+    # sit strictly between the pack's cold-end chemistry -- where a frozen,
+    # bypass-fed pack sits -- and the precipitation concentration -- where a
+    # pure pass-through sits.  Both bounds come from the run itself (the cold
+    # half is identical under old and new semantics, so the cold-end value is
+    # the frozen old export); measured here: 0.099174 < 0.099598 < 0.1.
+    cold_end_conc: float = float(conc["snow"][COLD_DAYS - 1])
+    q_vert = hyd["q_vert_snow"].to_numpy()[COLD_DAYS:]
+    export_conc: float = float(
+        np.sum(q_vert * conc["snow"][COLD_DAYS:]) / np.sum(q_vert)
+    )
+    assert export_conc > cold_end_conc, (
+        f"melt-season export chemistry {export_conc:.6f} mol/L is frozen at "
+        f"the cold-end value {cold_end_conc:.6f} mol/L: melt-season "
+        f"precipitation bypasses the pack instead of mixing into it"
+    )
+    assert export_conc < BUDGET_CONC, (
+        f"melt-season export chemistry {export_conc:.6f} mol/L is pure "
+        f"precipitation chemistry {BUDGET_CONC} mol/L: the pack exports "
+        f"undiluted pass-through instead of its mixed inventory"
     )

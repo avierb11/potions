@@ -78,8 +78,6 @@ def forcing(conc_in: NDArray[np.float64], forc_flux: float = 0.0) -> RtForcing:
         vert_flux=0.0,
         vap_flux=0.0,
         q_in=0.0,
-        lat_flux_ext=0.0,
-        vert_flux_ext=0.0,
     )
     hydro_forc = HydroForcing(
         precip=0.0,
